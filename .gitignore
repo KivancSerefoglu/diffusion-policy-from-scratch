@@ -1,0 +1,37 @@
+# Operating system files
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+*.so
+.Python
+*.egg-info/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Environment and local configuration
+.env
+.env.*
+!.env.example
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Machine learning outputs
+checkpoints/
+outputs/
+wandb/
+runs/
+logs/
+
+# Local datasets and generated artifacts
+data/
+
+# IDE settings
+.idea/
+.vscode/
