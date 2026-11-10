@@ -1,0 +1,5 @@
+numpy
+torch
+torchvision
+zarr<3
+gym-pusht
