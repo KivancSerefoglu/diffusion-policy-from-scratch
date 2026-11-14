@@ -49,6 +49,22 @@ def unnormalize(x, stats):
     return (x + 1.0) / 2.0 * span + stats["min"]
 
 
+def save_stats(stats, path):
+    """Save normalization stats to .npz so rollout can unnormalize actions."""
+    flat = {f"{key}__{bound}": value[bound] for key, value in stats.items() for bound in ("min", "max")}
+    np.savez(path, **flat)
+
+
+def load_stats(path):
+    """Inverse of save_stats."""
+    flat = np.load(path)
+    stats = {}
+    for name in flat.files:
+        key, bound = name.split("__")
+        stats.setdefault(key, {})[bound] = flat[name]
+    return stats
+
+
 # ---------------------------------------------------------------------------
 # Raw data
 # ---------------------------------------------------------------------------
