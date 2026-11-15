@@ -21,6 +21,9 @@ class TrainConfig:
     # data
     zarr_path: str = "data/pusht/pusht_cchi_v7_replay.zarr"
     mode: str = "lowdim"
+    policy: str = "diffusion"    # "diffusion" or "mlp" (behavior-cloning baseline)
+    mlp_hidden_dim: int = 1024
+    mlp_depth: int = 4
     horizon: int = 16           # T_p
     n_obs_steps: int = 2        # T_o
     n_action_steps: int = 8     # T_a

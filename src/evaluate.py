@@ -99,7 +99,7 @@ class NFECounter:
 
     def __init__(self, policy):
         self.count = 0
-        net = getattr(policy, "unet", None)
+        net = getattr(policy, "unet", None) or getattr(policy, "net", None)
         self.handle = net.register_forward_hook(self._hook) if net is not None else None
 
     def _hook(self, *_):
@@ -267,14 +267,25 @@ CSV_FIELDS = ["seed", "steps", "max_coverage", "mean_coverage", "final_coverage"
 
 
 def evaluate(ckpt_path, episodes=50, first_seed=100000, inference_steps=None, use_ema=True,
-             device="cuda", max_steps=300, videos=5, success_threshold=0.95, out_dir=None):
+             device="cuda", max_steps=300, videos=5, success_threshold=0.95, out_dir=None,
+             n_action_steps=None):
     device = resolve_device(device)
     policy, cfg = load_policy(ckpt_path, device, use_ema=use_ema)
+    max_ta = policy.horizon - policy.n_obs_steps + 1
+    if n_action_steps and not 1 <= n_action_steps <= max_ta:
+        raise ValueError(f"n_action_steps must be in [1, {max_ta}] for T_p={policy.horizon}")
     run_dir = os.path.dirname(os.path.dirname(os.path.abspath(ckpt_path)))
     stats = load_stats(os.path.join(run_dir, "norm_stats.npz"))
     sampler = policy.make_sampler(inference_steps)
-    sampler_name = f"ddim{inference_steps}" if sampler is not policy.noise_scheduler else \
-        f"ddpm{policy.noise_scheduler.num_train_timesteps}"
+    if sampler is None:
+        sampler_name = "direct"                       # MLP baseline: one forward pass
+    elif sampler is policy.noise_scheduler:
+        sampler_name = f"ddpm{sampler.num_train_timesteps}"
+    else:
+        sampler_name = f"ddim{inference_steps}"
+    if n_action_steps:                                # T_a ablation at evaluation time
+        policy.n_action_steps = n_action_steps
+        sampler_name += f"_ta{n_action_steps}"
     tag = f"{os.path.splitext(os.path.basename(ckpt_path))[0]}_{sampler_name}{'' if use_ema else '_noema'}"
     out_dir = out_dir or os.path.join(run_dir, "eval", tag)
     os.makedirs(os.path.join(out_dir, "videos"), exist_ok=True)
@@ -296,7 +307,8 @@ def evaluate(ckpt_path, episodes=50, first_seed=100000, inference_steps=None, us
 
     summary = summarize(results, success_threshold)
     summary.update(checkpoint=os.path.abspath(ckpt_path), sampler=sampler_name, ema=use_ema,
-                   first_seed=first_seed)
+                   first_seed=first_seed, n_action_steps=policy.n_action_steps,
+                   policy=cfg.policy, mode=cfg.mode)
     with open(os.path.join(out_dir, "episodes.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, CSV_FIELDS, extrasaction="ignore")
         w.writeheader()
@@ -319,11 +331,14 @@ def main():
     p.add_argument("--videos", type=int, default=5, help="record the first N episodes")
     p.add_argument("--success_threshold", type=float, default=0.95)
     p.add_argument("--out_dir", default=None)
+    p.add_argument("--n_action_steps", type=int, default=None,
+                   help="override T_a at evaluation (ablation); must be <= T_p - T_o + 1")
     args = p.parse_args()
 
     summary, _, out_dir = evaluate(args.checkpoint, args.episodes, args.first_seed,
                                    args.inference_steps, not args.no_ema, args.device,
-                                   args.max_steps, args.videos, args.success_threshold, args.out_dir)
+                                   args.max_steps, args.videos, args.success_threshold, args.out_dir,
+                                   args.n_action_steps)
     print(json.dumps(summary, indent=2))
     print(f"saved to {out_dir}")
 

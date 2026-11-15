@@ -35,7 +35,9 @@ from torch.utils.data import DataLoader, Subset
 
 from config import TrainConfig, add_arguments, from_args
 from dataset import executed_action_slice, make_datasets, save_stats
-from models.diffusion_policy import build_image_policy, build_lowdim_policy
+from models.diffusion_policy import LowdimObsEncoder, build_image_policy, build_lowdim_policy
+from models.mlp_baseline import MLPPolicy
+from models.observation_encoder import ImageObsEncoder
 from utils.ema import EMA
 
 LOG_FIELDS = ["epoch", "step", "lr", "train_loss", "val_loss", "val_action_rmse_px", "time_s"]
@@ -79,6 +81,15 @@ def resolve_device(name):
 
 
 def build_policy(cfg, stats=None):
+    if cfg.policy == "mlp":
+        enc = (LowdimObsEncoder(20) if cfg.mode == "lowdim"
+               else ImageObsEncoder(cfg.crop_size, cfg.num_keypoints, cfg.feature_dim))
+        policy = MLPPolicy(enc, horizon=cfg.horizon, n_obs_steps=cfg.n_obs_steps,
+                           n_action_steps=cfg.n_action_steps, hidden_dim=cfg.mlp_hidden_dim,
+                           depth=cfg.mlp_depth)
+        if stats is not None:
+            policy.set_action_stats(stats["action"])
+        return policy
     common = dict(horizon=cfg.horizon, n_obs_steps=cfg.n_obs_steps, n_action_steps=cfg.n_action_steps,
                   num_train_timesteps=cfg.num_train_timesteps, **cfg.unet_kwargs())
     if cfg.mode == "lowdim":
