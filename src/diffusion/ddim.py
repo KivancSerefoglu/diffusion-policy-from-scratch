@@ -5,7 +5,8 @@ DDIM reuses a network trained with the DDPM objective: the training loss only
 depends on the marginals q(A_k | A_0), which DDIM shares with DDPM. So the same
 noise predictions eps_theta(A_k, O, k) drive a shorter, by default
 deterministic, reverse process over a subsequence of the K training steps.
-Chi et al. use DDIM with 10 steps for their real-world runs (Sec. 4.2).
+Chi et al. use DDIM (100 training steps, 10 inference steps) for their
+real-world experiments to reduce latency.
 
 Indexing (same convention as diffusion/ddpm.py): a sample at training index k
 (0 <= k < K) has signal level alpha_bar_k. Index -1 means the clean action,
