@@ -1,4 +1,9 @@
-"""Training configuration for state-based Push-T with the CNN backbone.
+"""Training configuration for Push-T with the CNN backbone.
+
+Image-based runs (paper: 3000 epochs, batch 64):
+    python src/train.py --mode image --batch_size 64 --epochs 3000 --out_dir outputs/image_unet
+
+Defaults below are for the state-based policy.
 
 From the paper (Chi et al. 2024): T_o = 2, T_p = 16, T_a = 8, K = 100,
 4500 epochs, lr 1e-4, weight decay 1e-6, batch 256, cosine LR with 500
@@ -28,6 +33,11 @@ class TrainConfig:
     kernel_size: int = 5
     n_groups: int = 8
 
+    # image encoder (mode = "image")
+    crop_size: int = 84
+    num_keypoints: int = 32
+    feature_dim: int = 64
+
     # optimization
     epochs: int = 4500
     batch_size: int = 256
@@ -37,6 +47,7 @@ class TrainConfig:
     warmup_steps: int = 500
     ema_max_decay: float = 0.9999
     grad_clip: float = 0.0       # 0 = off
+    amp: bool = False            # fp16 mixed precision (CUDA only)
 
     # evaluation / logging
     val_every: int = 10          # epochs
@@ -68,6 +79,9 @@ def add_arguments(parser, defaults=None):
         value = getattr(defaults, f.name)
         if isinstance(value, tuple):
             parser.add_argument(f"--{f.name}", type=type(value[0]), nargs="+", default=value)
+        elif isinstance(value, bool):
+            parser.add_argument(f"--{f.name}", type=lambda s: s.lower() in ("1", "true", "yes"),
+                                default=value)
         else:
             parser.add_argument(f"--{f.name}", type=type(value), default=value)
     return parser

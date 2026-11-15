@@ -129,3 +129,9 @@ class DiffusionPolicy(nn.Module):
 
 def build_lowdim_policy(obs_dim=20, **kwargs):
     return DiffusionPolicy(LowdimObsEncoder(obs_dim), **kwargs)
+
+
+def build_image_policy(crop_size=84, num_keypoints=32, feature_dim=64, **kwargs):
+    """ResNet-18 image encoder + agent position, trained end to end with the U-Net."""
+    from models.observation_encoder import ImageObsEncoder
+    return DiffusionPolicy(ImageObsEncoder(crop_size, num_keypoints, feature_dim), **kwargs)

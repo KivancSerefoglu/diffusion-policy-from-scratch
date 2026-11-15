@@ -42,7 +42,7 @@ from collections import deque
 import numpy as np
 import torch
 
-from dataset import executed_action_slice, load_stats, lowdim_obs_from_state
+from dataset import executed_action_slice, load_stats, lowdim_obs_from_state, normalize
 from train import load_policy, resolve_device
 
 WORKSPACE = 512.0  # gym-pusht coordinates are pixels of a 512 x 512 workspace
@@ -52,15 +52,18 @@ WORKSPACE = 512.0  # gym-pusht coordinates are pixels of a 512 x 512 workspace
 # environment and observations
 # ---------------------------------------------------------------------------
 
-def make_env(render=False):
+def make_env(render=False, obs_type="state"):
     import gymnasium as gym
     import gym_pusht  # noqa: F401  (registers the env)
-    return gym.make("gym_pusht/PushT-v0", obs_type="state",
-                    render_mode="rgb_array" if render else None)
+    # rgb_array is required for pixel observations; frames are only drawn
+    # when env.render() is called (videos) or pixels are observed.
+    return gym.make("gym_pusht/PushT-v0", obs_type=obs_type, render_mode="rgb_array")
 
 
 class LowdimObsBuilder:
     """History of raw env states [T_o, 5] -> policy batch {"obs": [1, T_o, 20]}."""
+
+    obs_type = "state"
 
     def __init__(self, stats):
         self.stats = stats
@@ -68,6 +71,27 @@ class LowdimObsBuilder:
     def __call__(self, history, device):
         o = lowdim_obs_from_state(np.stack(history), self.stats).astype(np.float32)
         return {"obs": torch.from_numpy(o)[None].to(device)}
+
+
+class ImageObsBuilder:
+    """History of env obs {"pixels": [96, 96, 3] uint8, "agent_pos": [2]} ->
+    {"image": [1, T_o, 3, 96, 96] in [0, 1], "agent_pos": [1, T_o, 2] normalized},
+    the same preprocessing as PushTDataset in image mode."""
+
+    obs_type = "pixels_agent_pos"
+
+    def __init__(self, stats):
+        self.stats = stats
+
+    def __call__(self, history, device):
+        img = np.stack([h["pixels"] for h in history]).astype(np.float32) / 255.0
+        pos = normalize(np.stack([h["agent_pos"] for h in history]), self.stats["agent_pos"])
+        return {"image": torch.from_numpy(img).permute(0, 3, 1, 2)[None].to(device),
+                "agent_pos": torch.from_numpy(pos.astype(np.float32))[None].to(device)}
+
+
+def obs_builder_for(mode, stats):
+    return {"lowdim": LowdimObsBuilder, "image": ImageObsBuilder}[mode](stats)
 
 
 class NFECounter:
@@ -99,10 +123,16 @@ def reset_to_state(env, state):
     Reset once, measure the offset, and reset again with it subtracted.
     """
     state = np.asarray(state, dtype=np.float64)
-    obs, _ = env.reset(options={"reset_to_state": state})
+    env.reset(options={"reset_to_state": state})
     fixed = state.copy()
-    fixed[2:4] -= obs[2:4] - state[2:4]
+    fixed[2:4] -= sim_state(env)[2:4] - state[2:4]
     return env.reset(options={"reset_to_state": fixed})
+
+
+def sim_state(env):
+    """[agent_x, agent_y, block_x, block_y, block_angle], for any obs_type."""
+    u = env.unwrapped
+    return np.array([*u.agent.position, *u.block.position, u.block.angle % (2 * np.pi)])
 
 
 # ---------------------------------------------------------------------------
@@ -126,7 +156,7 @@ def rollout(policy, env, obs_builder, seed, sampler=None, max_steps=300,
     g = torch.Generator(device=device).manual_seed(seed)
     nfe = NFECounter(policy)
 
-    states, coverage, rewards, latencies, nfes, frames = [obs], [], [], [], [], []
+    states, coverage, rewards, latencies, nfes, frames = [sim_state(env)], [], [], [], [], []
     plan = None
     if record:
         frames.append(draw_frame(env.render(), plan, None, exec_slice, 0.0, 0))
@@ -148,7 +178,7 @@ def rollout(policy, env, obs_builder, seed, sampler=None, max_steps=300,
         for i, a in enumerate(chunk):
             obs, reward, terminated, truncated, info = env.step(a)
             history.append(obs)
-            states.append(obs)
+            states.append(sim_state(env))
             coverage.append(float(info["coverage"]))
             rewards.append(float(reward))
             steps += 1
@@ -249,8 +279,8 @@ def evaluate(ckpt_path, episodes=50, first_seed=100000, inference_steps=None, us
     out_dir = out_dir or os.path.join(run_dir, "eval", tag)
     os.makedirs(os.path.join(out_dir, "videos"), exist_ok=True)
 
-    obs_builder = LowdimObsBuilder(stats)
-    env = make_env(render=videos > 0)
+    obs_builder = obs_builder_for(cfg.mode, stats)
+    env = make_env(render=videos > 0, obs_type=obs_builder.obs_type)
     results = []
     for i in range(episodes):
         seed = first_seed + i

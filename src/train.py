@@ -35,7 +35,7 @@ from torch.utils.data import DataLoader, Subset
 
 from config import TrainConfig, add_arguments, from_args
 from dataset import executed_action_slice, make_datasets, save_stats
-from models.diffusion_policy import build_lowdim_policy
+from models.diffusion_policy import build_image_policy, build_lowdim_policy
 from utils.ema import EMA
 
 LOG_FIELDS = ["epoch", "step", "lr", "train_loss", "val_loss", "val_action_rmse_px", "time_s"]
@@ -79,11 +79,15 @@ def resolve_device(name):
 
 
 def build_policy(cfg, stats=None):
-    if cfg.mode != "lowdim":
-        raise NotImplementedError("image mode is added with the observation encoder (Stage 7)")
-    policy = build_lowdim_policy(horizon=cfg.horizon, n_obs_steps=cfg.n_obs_steps,
-                                 n_action_steps=cfg.n_action_steps,
-                                 num_train_timesteps=cfg.num_train_timesteps, **cfg.unet_kwargs())
+    common = dict(horizon=cfg.horizon, n_obs_steps=cfg.n_obs_steps, n_action_steps=cfg.n_action_steps,
+                  num_train_timesteps=cfg.num_train_timesteps, **cfg.unet_kwargs())
+    if cfg.mode == "lowdim":
+        policy = build_lowdim_policy(**common)
+    elif cfg.mode == "image":
+        policy = build_image_policy(crop_size=cfg.crop_size, num_keypoints=cfg.num_keypoints,
+                                    feature_dim=cfg.feature_dim, **common)
+    else:
+        raise ValueError(f"unknown mode {cfg.mode}")
     if stats is not None:
         policy.set_action_stats(stats["action"])
     return policy
@@ -178,6 +182,10 @@ def train(cfg):
                                   weight_decay=cfg.weight_decay)
     total_steps = cfg.epochs * len(train_loader)
     lr_sched = cosine_with_warmup(optimizer, cfg.warmup_steps, total_steps)
+    # fp16 autocast for the forward pass; the loss is scaled to avoid
+    # gradient underflow. Weights, optimizer state and EMA stay in fp32.
+    use_amp = cfg.amp and device.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     start_epoch, step = 0, 0
     if cfg.resume:
@@ -186,6 +194,8 @@ def train(cfg):
         ema.load_state_dict(ckpt["ema"])
         optimizer.load_state_dict(ckpt["optimizer"])
         lr_sched.load_state_dict(ckpt["lr_scheduler"])
+        if "scaler" in ckpt:
+            scaler.load_state_dict(ckpt["scaler"])
         loader_gen.set_state(ckpt["loader_generator"])
         set_rng_state(ckpt["rng"])
         start_epoch, step = ckpt["epoch"] + 1, ckpt["step"]
@@ -207,7 +217,7 @@ def train(cfg):
     def checkpoint(epoch, path):
         save_checkpoint(path, policy=policy.state_dict(), ema=ema.state_dict(),
                         optimizer=optimizer.state_dict(), lr_scheduler=lr_sched.state_dict(),
-                        loader_generator=loader_gen.get_state(), rng=rng_state(),
+                        scaler=scaler.state_dict(), loader_generator=loader_gen.get_state(), rng=rng_state(),
                         epoch=epoch, step=step, config=cfg.to_dict())
 
     t0 = time.time()
@@ -217,12 +227,15 @@ def train(cfg):
         running, n = 0.0, 0
         for batch in train_loader:
             batch = to_device(batch, device)
-            loss = policy.compute_loss(batch)
+            with torch.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                loss = policy.compute_loss(batch)
             optimizer.zero_grad(set_to_none=True)
-            loss.backward()
+            scaler.scale(loss).backward()
             if cfg.grad_clip > 0:
+                scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(policy.parameters(), cfg.grad_clip)
-            optimizer.step()
+            scaler.step(optimizer)
+            scaler.update()
             lr_sched.step()
             ema.update(policy)
             step += 1
