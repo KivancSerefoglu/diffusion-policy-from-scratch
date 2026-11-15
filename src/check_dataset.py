@@ -93,7 +93,7 @@ def main(zarr_path):
     stats_path = os.path.join(OUT_DIR, "norm_stats.npz")
     save_stats(train.stats, stats_path)
     loaded = load_stats(stats_path)
-    ok = all(np.array_equal(loaded[k][b], train.stats[k][b]) for k in train.stats for b in ("min", "max"))
+    ok = all(np.array_equal(loaded[k][b], train.stats[k][b]) for k in train.stats for b in train.stats[k])
     check("stats survive save_stats / load_stats", ok, stats_path)
 
     # ---- Windowing ----------------------------------------------------------

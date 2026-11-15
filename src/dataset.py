@@ -50,8 +50,12 @@ def unnormalize(x, stats):
 
 
 def save_stats(stats, path):
-    """Save normalization stats to .npz so rollout can unnormalize actions."""
-    flat = {f"{key}__{bound}": value[bound] for key, value in stats.items() for bound in ("min", "max")}
+    """Save normalization stats to .npz so rollout can unnormalize actions.
+
+    stats is a two-level dict {key: {name: array}}; besides min/max it also
+    holds the block keypoint frame used to rebuild lowdim observations.
+    """
+    flat = {f"{key}__{name}": arr for key, value in stats.items() for name, arr in value.items()}
     np.savez(path, **flat)
 
 
@@ -66,6 +70,75 @@ def load_stats(path):
 
 
 # ---------------------------------------------------------------------------
+# Block keypoints <-> block pose
+# ---------------------------------------------------------------------------
+# The zarr release stores 9 keypoints on the T block, but gym-pusht does not
+# expose them (its "environment_state" is the 8 polygon corners instead). The
+# 9 keypoints are rigidly attached to the block, so they can be rebuilt from
+# the block pose (x, y, angle) that both the zarr ("data/state") and the env
+# (obs_type="state") provide:
+#
+#     keypoint_world = block_xy + R(angle) @ keypoint_local
+#
+# keypoint_local (9, 2) is estimated once from the training frames.
+
+def fit_block_keypoints(keypoint, block_pose):
+    """Estimate the 9 keypoints in the block's own frame.
+
+    keypoint:   (N, 18) world keypoints
+    block_pose: (N, 3)  block x, y, angle
+    Returns (9, 2) local coordinates (mean over frames of R(-angle) (kp - xy)).
+    """
+    kp = keypoint.reshape(len(keypoint), -1, 2).astype(np.float64)
+    d = kp - block_pose[:, None, :2]
+    c = np.cos(block_pose[:, 2])[:, None]
+    s = np.sin(block_pose[:, 2])[:, None]
+    local_x = c * d[..., 0] + s * d[..., 1]
+    local_y = -s * d[..., 0] + c * d[..., 1]
+    return np.stack([local_x, local_y], axis=-1).mean(axis=0).astype(np.float32)
+
+
+def block_keypoints_from_pose(block_pose, keypoint_local):
+    """World keypoints (..., 18) from block pose (..., 3) and local frame (9, 2)."""
+    block_pose = np.asarray(block_pose, dtype=np.float64)
+    c = np.cos(block_pose[..., 2])[..., None]
+    s = np.sin(block_pose[..., 2])[..., None]
+    lx, ly = keypoint_local[:, 0], keypoint_local[:, 1]
+    x = block_pose[..., 0:1] + c * lx - s * ly
+    y = block_pose[..., 1:2] + s * lx + c * ly
+    kp = np.stack([x, y], axis=-1)                       # (..., 9, 2)
+    return kp.reshape(*kp.shape[:-2], -1).astype(np.float32)
+
+
+def lowdim_obs_from_state(state, stats):
+    """Normalized lowdim observation (..., 20) from a raw state (..., 5).
+
+    state = [agent_x, agent_y, block_x, block_y, block_angle], as returned by
+    gym-pusht with obs_type="state". The layout matches PushTDataset: 18
+    keypoint values followed by the 2 agent position values.
+    """
+    state = np.asarray(state, dtype=np.float32)
+    kp = block_keypoints_from_pose(state[..., 2:5], stats["block_keypoints"]["local"])
+    return np.concatenate([
+        normalize(kp, stats["keypoint"]),
+        normalize(state[..., :2], stats["agent_pos"]),
+    ], axis=-1).astype(np.float32)
+
+
+def executed_action_slice(n_obs_steps, n_action_steps):
+    """Which entries of a predicted action window are executed in closed loop.
+
+    A window covers time steps t-(T_o-1) ... t-(T_o-1)+T_p-1 where t is the
+    current step (the latest observation sits at window index T_o-1). The
+    action for the current step is therefore window index T_o-1, and the T_a
+    executed actions are [T_o-1, T_o-1+T_a). Executing [0, T_a) instead would
+    replay an action that belongs to the previous step.
+    """
+    start = n_obs_steps - 1
+    return slice(start, start + n_action_steps)
+
+
+# ---------------------------------------------------------------------------
 # Raw data
 # ---------------------------------------------------------------------------
 
@@ -73,6 +146,7 @@ def load_pusht_zarr(path):
     """Load the arrays we need from the zarr release into memory.
 
     Returns a dict with:
+        state         (N, 5)  float32, agent x, y, block x, y, block angle
         agent_pos     (N, 2)  float32, pixels in the 512x512 workspace
         keypoint      (N, 18) float32, 9 (x, y) points on the T block
         action        (N, 2)  float32, target agent position
@@ -91,6 +165,7 @@ def load_pusht_zarr(path):
     img = np.clip(np.round(img), 0, 255).astype(np.uint8)
 
     return {
+        "state": state.astype(np.float32),
         "agent_pos": state[:, :2].astype(np.float32),
         "keypoint": keypoint.reshape(len(keypoint), -1).astype(np.float32),
         "action": action.astype(np.float32),
@@ -110,8 +185,14 @@ def make_window_index(episode_ends, horizon, n_obs_steps, n_action_steps):
     edge; those positions are filled by repeating the first or last frame.
     Starting at -(n_obs_steps - 1) lets the policy learn the first decision
     of an episode, where fewer than n_obs_steps past frames exist. Ending at
-    L - horizon + n_action_steps - 1 keeps at least one executed action
-    inside the real episode.
+    L - horizon + n_action_steps - 1 places the episode's last real frame at
+    window index horizon - n_action_steps; with the default horizons
+    (T_o=2, T_a=8, T_p=16) the executed slice [T_o-1, T_o-1+T_a) = [1, 9)
+    therefore always lies inside the real episode and only the tail of the
+    window, which is never executed, is padded.
+
+    The window set depends on n_action_steps, so for a T_a ablation train
+    once with the default and vary T_a only at evaluation time.
     """
     index = []
     start = 0
@@ -181,6 +262,7 @@ class PushTDataset(Dataset):
         frames = np.concatenate([np.arange(starts[e], ends[e]) for e in episodes])
         sub_ends = np.cumsum([ends[e] - starts[e] for e in episodes])
 
+        self.state = raw["state"][frames]
         self.agent_pos = raw["agent_pos"][frames]
         self.keypoint = raw["keypoint"][frames]
         self.action = raw["action"][frames]
@@ -192,6 +274,9 @@ class PushTDataset(Dataset):
                 "agent_pos": compute_stats(self.agent_pos),
                 "keypoint": compute_stats(self.keypoint),
                 "action": compute_stats(self.action),
+                # Geometry, not a normalizer: lets evaluation rebuild the 18
+                # keypoint values from the env's block pose.
+                "block_keypoints": {"local": fit_block_keypoints(self.keypoint, self.state[:, 2:5])},
             }
         self.stats = stats
 
