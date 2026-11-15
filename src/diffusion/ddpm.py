@@ -103,11 +103,12 @@ class DDPMScheduler:
         """values[k] reshaped to broadcast against `like` ([B, ...]).
 
         k may be an integer (python or numpy; same step for the whole batch)
-        or a [B] tensor.
+        or a [B] tensor. For an integer k a python float is returned, so the
+        sampling loop does no host-to-device copies.
         """
-        values = values.to(like.device)
         if isinstance(k, numbers.Integral):
-            return values[int(k)].to(like.dtype)
+            return values[int(k)].item()
+        values = values.to(like.device)
         k = k.to(like.device).long()
         return values[k].to(like.dtype).view(-1, *([1] * (like.dim() - 1)))
 
@@ -168,7 +169,7 @@ class DDPMScheduler:
         if k > 0:
             var = self._gather(self.posterior_variance, k, noisy)
             z = randn(noisy.shape, generator, noisy.device, noisy.dtype)
-            prev = mean + var.sqrt() * z
+            prev = mean + var ** 0.5 * z
         else:
             prev = mean  # at k = 0 the posterior mean equals the clipped A0_hat
 

@@ -1,3 +1,5 @@
+# NVIDIA V100 (sm_70) servers: install torch from the cu126 index first; newer CUDA builds dropped Volta:
+#   pip install torch==2.14.1 torchvision --index-url https://download.pytorch.org/whl/cu126
 numpy
 torch
 torchvision
