@@ -157,6 +157,7 @@ def rollout(policy, env, obs_builder, seed, sampler=None, max_steps=300,
     nfe = NFECounter(policy)
 
     states, coverage, rewards, latencies, nfes, frames = [sim_state(env)], [], [], [], [], []
+    executed = []  # every action sent to the env, in pixels
     plan = None
     if record:
         frames.append(draw_frame(env.render(), plan, None, exec_slice, 0.0, 0))
@@ -177,6 +178,7 @@ def rollout(policy, env, obs_builder, seed, sampler=None, max_steps=300,
 
         for i, a in enumerate(chunk):
             obs, reward, terminated, truncated, info = env.step(a)
+            executed.append(a)
             history.append(obs)
             states.append(sim_state(env))
             coverage.append(float(info["coverage"]))
@@ -196,7 +198,8 @@ def rollout(policy, env, obs_builder, seed, sampler=None, max_steps=300,
            "latency_ms_mean": 1e3 * float(np.mean(latencies)),
            "latency_ms_median": 1e3 * float(np.median(latencies)),
            "nfe_per_chunk": float(np.mean(nfes)), "nfe_total": int(np.sum(nfes)),
-           "latencies_ms": [1e3 * t for t in latencies], "states": np.stack(states)}
+           "latencies_ms": [1e3 * t for t in latencies], "states": np.stack(states),
+           "actions": np.stack(executed)}
     if record:
         out["frames"] = frames
     return out
@@ -299,6 +302,7 @@ def evaluate(ckpt_path, episodes=50, first_seed=100000, inference_steps=None, us
         if "frames" in r:
             save_video(r.pop("frames"), os.path.join(out_dir, "videos", f"seed{seed}.mp4"))
         r.pop("states")
+        r.pop("actions")
         results.append(r)
         print(f"[{i + 1:3d}/{episodes}] seed {seed}  steps {r['steps']:3d}  "
               f"max_cov {r['max_coverage']:.3f}  mean_cov {r['mean_coverage']:.3f}  "
