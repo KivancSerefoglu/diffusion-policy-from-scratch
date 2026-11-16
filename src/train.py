@@ -270,8 +270,10 @@ def train(cfg):
         if (epoch + 1) % cfg.ckpt_every == 0 or last or out_of_time:
             checkpoint(epoch, os.path.join(ckpt_dir, "latest.pt"))
         if cfg.snapshot_every and (epoch + 1) % cfg.snapshot_every == 0:
+            # Both weight sets, so EMA vs raw weights can be compared at every snapshot.
             save_checkpoint(os.path.join(ckpt_dir, f"ema_epoch{epoch + 1:04d}.pt"),
-                            ema=ema.state_dict(), epoch=epoch, step=step, config=cfg.to_dict())
+                            ema=ema.state_dict(), policy=policy.state_dict(),
+                            epoch=epoch, step=step, config=cfg.to_dict())
         if out_of_time:
             print(f"time budget of {cfg.max_hours} h reached after epoch {epoch}", flush=True)
             break
