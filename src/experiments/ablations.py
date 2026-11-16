@@ -21,6 +21,8 @@ import os
 import sys
 import time
 
+import torch
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from evaluate import evaluate  # noqa: E402
@@ -33,6 +35,7 @@ PRESETS = {
         + [dict(inference_steps=10, use_ema=False)]
     ),
     "final_ddpm": [dict(inference_steps=None)],
+    "ema": [dict(inference_steps=10), dict(inference_steps=10, use_ema=False)],
     "final_both": [dict(inference_steps=None), dict(inference_steps=10)],
 }
 
@@ -67,7 +70,13 @@ def main():
     out_csv = os.path.join(run_dir, "eval", f"ablations_{args.preset}.csv")
     os.makedirs(os.path.dirname(out_csv), exist_ok=True)
     rows = []
+    has_raw = "policy" in torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     for kw in PRESETS[args.preset]:
+        if kw.get("use_ema") is False and not has_raw:
+            # EMA snapshots (ema_epoch*.pt) hold only the averaged weights; the
+            # EMA ablation needs a full checkpoint (latest.pt) with both.
+            print(f"skip {describe(kw)}: {args.checkpoint} has no raw (non-EMA) weights", flush=True)
+            continue
         s, _, out = evaluate(args.checkpoint, episodes=args.episodes, device=args.device,
                              videos=args.videos, **kw)
         row = {"setting": describe(kw), "ema": s["ema"], "out_dir": out,
