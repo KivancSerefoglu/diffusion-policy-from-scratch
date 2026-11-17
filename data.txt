@@ -1,0 +1,47 @@
+DATA: Push-T demonstrations (CS512 final project, Diffusion Policy from scratch)
+==============================================================================
+
+Dataset
+-------
+Name:     Push-T, pusht_cchi_v7_replay.zarr (official Diffusion Policy training data)
+Source:   distributed by the Diffusion Policy authors (Chi et al., IJRR 2024) as pusht.zip:
+          https://diffusion-policy.cs.columbia.edu/data/training/pusht.zip   [TODO: confirm this is the link used]
+Size:     32 MB (zarr directory), 206 human demonstration episodes, 25,650 frames at 10 Hz
+Location: data/pusht/pusht_cchi_v7_replay.zarr   (not committed to git; see .gitignore)
+Simulator: gym-pusht (pip install gym-pusht), environment gym_pusht/PushT-v0
+
+Contents (zarr arrays)
+----------------------
+data/state        (25650, 5)          float  agent x, agent y, block x, block y, block angle (rad)
+data/keypoint     (25650, 9, 2)       float  9 keypoints rigidly attached to the T block (pixels)
+data/action       (25650, 2)          float  commanded agent target position, pixels of the 512 x 512 workspace
+data/img          (25650, 96, 96, 3)  uint8  RGB camera image
+meta/episode_ends (206,)              int    exclusive end index of each episode
+
+How the project uses it
+-----------------------
+Split:          by episode with a fixed seed (0): 185 train / 21 validation episodes
+                (21,919 train / 2,289 validation windows). No frame of a validation episode is used in training.
+Normalization:  per-dimension min-max to [-1, 1] using training-split statistics only
+                (saved with every run as norm_stats.npz).
+Windows:        T_o = 2 observation steps, T_p = 16 predicted actions, T_a = 8 executed actions.
+                Episode starts are padded by repeating the first frame.
+Observations:   state-based: 9 keypoints + agent position = 20 numbers per step
+                image-based: 96 x 96 RGB image + agent position per step
+Evaluation:     50 fixed gym-pusht environment seeds (100000-100049), the same for every policy.
+
+Checks (src/check_dataset.py, src/tests/test_dataset.py, src/tests/test_evaluate.py)
+-------------------------------------------------------------------------------------
+- All 20 window/normalization checks pass; no window crosses an episode boundary.
+- Replaying the recorded actions in gym-pusht reproduces the recorded states with 0.00 px error.
+- Simulator-rendered frames match the dataset images (mean difference 0.03-0.12 of 255).
+- Demonstration quality: max coverage per demo 0.86-0.97 (mean 0.90); only 3% reach 0.95;
+  mean env reward clip(coverage / 0.95) = 0.947.
+
+Download and set up (from the repo root)
+----------------------------------------
+mkdir -p data && cd data
+curl -L -o pusht.zip https://diffusion-policy.cs.columbia.edu/data/training/pusht.zip
+unzip pusht.zip && cd ..
+# the zarr folder must end up at data/pusht/pusht_cchi_v7_replay.zarr (move it there if the zip layout differs)
+python src/check_dataset.py data/pusht/pusht_cchi_v7_replay.zarr   # should print 20/20 checks passed

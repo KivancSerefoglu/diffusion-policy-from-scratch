@@ -11,8 +11,10 @@ All numbers come from files in `outputs/` (see the last section).
 
 | Policy (50 fixed seeds) | Mean max reward | Mean max coverage | Success (cov ≥ 0.95) | Latency / action chunk |
 |---|---|---|---|---|
-| State diffusion, final (epoch 4500), DDPM-100 | **0.931** | 0.893 | **80%** | 706 ms |
-| State diffusion, final (epoch 4500), DDIM-10 | 0.915 | 0.878 | 68% | 74 ms |
+| **State diffusion, 3 training seeds (A100), final, DDIM-10** | **0.951 ± 0.014** | **0.911 ± 0.013** | **78 ± 5%** | 58 ms |
+| State diffusion, 3 training seeds (A100), final, DDPM-100 | 0.944 ± 0.019 | 0.905 ± 0.018 | 75 ± 8% | 576 ms |
+| State diffusion, first run (V100), final (epoch 4500), DDPM-100 | 0.931 | 0.893 | 80% | 706 ms |
+| State diffusion, first run (V100), final, DDIM-10 | 0.915 | 0.878 | 68% | 74 ms |
 | Image diffusion, final (epoch 1000), DDPM-100 | 0.914 | 0.874 | 42% | 900 ms |
 | Image diffusion, final (epoch 1000), DDIM-10 | 0.850 | 0.812 | 38% | 130 ms * |
 | MLP baseline, best snapshot (epoch 1000) | 0.760 | 0.726 | 20% | 0.7 ms |
@@ -27,18 +29,22 @@ average over checkpoints". \* measured while another evaluation shared the GPU;
 the image policy's undisturbed DDIM-10 latency is 75–78 ms.
 
 Main findings:
-1. The paper's Push-T results reproduce for both observation types (state
-   0.93 vs 0.91–0.95; image 0.91 vs 0.84–0.91), with the image policy trained
-   for only 1000 of the paper's 3000 epochs.
-2. The diffusion policy beats direct MSE regression (MLP) on every measure:
-   4x the success rate at the final checkpoints, and executed actions as smooth
-   as the human demonstrations (jerk 5.3 px vs 5.6 px for demos; MLP 9.9–23.5 px).
-3. DDIM with 10 steps matches DDPM with 100 steps within noise at 10x lower latency.
-4. Executing action sequences matters: replanning every step (T_a = 1) drops
-   the reward to 0.80, against 0.92 for T_a = 8 or 15.
-5. Sample diversity, and with it multimodality, is high early in training
-   (epoch 500) and collapses with long training (epoch 3000) as the model
-   memorizes the demonstrations; rollout reward drops only slightly.
+1. The paper's Push-T results reproduce for both observation types. State: 0.951 ± 0.014 over 3 training seeds,
+   against the paper's 0.91–0.95. Image: 0.91, against 0.84–0.91, with the image policy trained for only 1000
+   of the paper's 3000 epochs.
+2. The diffusion policy beats direct MSE regression (MLP) on every measure: 78% vs 6–20% success, and executed
+   actions as smooth as the human demonstrations (jerk 5.3 px vs 5.6 px for demos; MLP 9.9–23.5 px).
+3. DDIM with 10 steps matches DDPM with 100 steps (78 ± 5% vs 75 ± 8% success over 3 seeds) at 10x lower
+   latency (58 vs 576 ms per action chunk on an A100).
+4. The action execution horizon matters most: T_a = 8 reaches 78 ± 5% success. Replanning every step (T_a = 1)
+   gives 29 ± 3%, T_a = 4 gives 42 ± 7%, and the longest possible horizon (T_a = 15) gives 63 ± 6%.
+5. EMA helps while training is still moving: with EMA, success is 4–14 points higher at every snapshot up to
+   epoch 2500, averaged over 3 seeds. Once the cosine learning rate has decayed, the EMA and raw weights
+   perform the same.
+6. Sample diversity, and with it multimodality, is high early in training (epoch 500) and collapses with long
+   training (epoch 3000) as the model memorizes the demonstrations; rollout reward drops only slightly.
+
+Figures for all of these are in `docs/figures/` (section 9).
 
 ---
 
@@ -68,6 +74,24 @@ GPU allocation (one experiment per GPU, no multi-GPU training):
 | 1 | snapshot evaluations, EMA ablations |
 | 2 | image diffusion policy, 1000 epochs; then its final DDPM evaluation |
 | 3 | MLP baseline; state ablations; diffusion vs MLP comparisons |
+
+### Three-seed runs and ablations: Chameleon Cloud bare-metal node (second lease)
+
+| | |
+|---|---|
+| Provider | Chameleon Cloud (lease ends 2026-11-18 04:35), image `CC-Ubuntu22.04-CUDA` |
+| GPUs | 4 x NVIDIA A100 80GB PCIe (Ampere, compute capability 8.0, 80 GB each) |
+| NVIDIA driver | 560.35.05 (supports CUDA 12.6) |
+| CPU | 2 x Intel Xeon Platinum 8380 @ 2.30 GHz (160 logical cores) |
+| RAM | 503 GiB |
+| Disk | 1.7 TB NVMe |
+| OS | Ubuntu 22.04.5 LTS, kernel 5.15.0-185-generic |
+| Python / PyTorch | 3.10.12 / 2.14.1+cu126 (same software versions as the V100 node) |
+
+GPU allocation: GPUs 0–2 trained the state policy with seeds 0, 1, 2 (one seed per GPU, about 5.5–6 h each,
+4.6 s/epoch) and then ran that seed's ablations. GPU 3 evaluated every snapshot with EMA and raw weights.
+Measured speed on the A100: state policy 4.5 s/epoch (vs 8.8 s on the V100), image policy 25 s/epoch (vs 31 s);
+fp16 autocast again gave no speed-up.
 
 ### Development: local machine (code, unit tests, smoke runs)
 
@@ -212,7 +236,56 @@ Early checks:
 - Image policy at epoch 40: reward 0.714 on 20 seeds.
 - A stay-still policy reaches only 0.17 mean max coverage.
 
-### 6.2 Ablations (state policy, epoch-3000 snapshot, 50 seeds)
+### 6.2 Ablations: proposal settings, 3 training seeds (main result)
+
+The state policy was trained 3 times (seeds 0, 1, 2; identical settings and data split, A100). Each ablation
+was evaluated on each seed's final checkpoint (epoch 4500) with the same 50 evaluation seeds, and the table
+reports mean ± std over the 3 training seeds (`outputs/ablations_3seeds.md`, figures
+`ablation_steps.png` and `ablation_horizon.png`).
+
+| Ablation | Setting | Success | Max coverage | Reward | Latency / chunk | NFE |
+|---|---|---|---|---|---|---|
+| A. Denoising steps | DDPM-100 | 75 ± 8% | 0.905 ± 0.018 | 0.944 ± 0.019 | 576 ± 21 ms | 100 |
+| | DDIM-20 | 75 ± 6% | 0.907 ± 0.017 | 0.946 ± 0.018 | 116 ± 4 ms | 20 |
+| | DDIM-10 | 78 ± 5% | 0.911 ± 0.013 | 0.951 ± 0.014 | 58 ± 2 ms | 10 |
+| B. Action horizon (DDIM-10) | T_a = 1 | 29 ± 3% | 0.784 ± 0.034 | 0.822 ± 0.035 | 58 ms | 10 |
+| | T_a = 4 | 42 ± 7% | 0.862 ± 0.025 | 0.904 ± 0.027 | 58 ms | 10 |
+| | T_a = 8 | 78 ± 5% | 0.911 ± 0.013 | 0.951 ± 0.014 | 58 ms | 10 |
+| | T_a = 15 | 63 ± 6% | 0.868 ± 0.020 | 0.907 ± 0.021 | 58 ms | 10 |
+| C. EMA (DDIM-10, final) | EMA weights | 78 ± 5% | 0.911 ± 0.013 | 0.951 ± 0.014 | 58 ms | 10 |
+| | raw weights | 78 ± 5% | 0.912 ± 0.011 | 0.952 ± 0.012 | 58 ms | 10 |
+
+- **T_a = 15 instead of 16.** The proposal listed T_a = 16, but with T_p = 16 and T_o = 2 only 15 predicted
+  actions start at the current step. The 16th would replay an action from before the current observation.
+- **"Training without EMA" uses the raw weights of the same run.** The EMA never feeds back into training,
+  so this is exactly the without-EMA condition. Snapshots of the 3-seed runs store both weight sets.
+
+**EMA over training**, mean over the 3 seeds (figure `ema_vs_raw.png`):
+
+| Epoch | EMA reward | Raw reward | EMA success | Raw success |
+|---|---|---|---|---|
+| 500 | 0.969 | 0.945 | 79% | 65% |
+| 1000 | 0.963 | 0.963 | 82% | 75% |
+| 1500 | 0.961 | 0.955 | 77% | 72% |
+| 2000 | 0.959 | 0.962 | 84% | 80% |
+| 2500 | 0.958 | 0.951 | 78% | 73% |
+| 3000 | 0.950 | 0.947 | 78% | 78% |
+| 3500 | 0.945 | 0.950 | 78% | 77% |
+| 4000 | 0.944 | 0.941 | 79% | 80% |
+| 4500 | 0.951 | 0.952 | 78% | 78% |
+
+With EMA, success is higher at every snapshot up to epoch 2500 (+4 to +14 points); afterwards the two are
+equal. The reward gap is clear only at epoch 500. This matches how the EMA works: while the learning rate is
+large, the averaged weights smooth out noisy updates; once the cosine schedule has decayed the raw weights
+stop moving and the average equals them. Individual-snapshot differences are within the ±7-point noise of
+50 episodes, but their consistent direction over 5 snapshots and 3 seeds is the evidence.
+
+Per-seed final results (DDIM-10 / DDPM-100 reward): seed 0 0.935 / 0.925, seed 1 0.955 / 0.944,
+seed 2 0.961 / 0.962. Final validation loss 0.198–0.202 for all seeds.
+
+### 6.2b Earlier single-seed ablations (V100 run, epoch-3000 snapshot, 50 seeds)
+
+Kept for reference; they agree with the 3-seed results and add DDIM-5 and DDIM-50.
 
 | Setting | Reward | Coverage | Success | Latency / chunk | NFE / chunk |
 |---|---|---|---|---|---|
@@ -233,7 +306,7 @@ Early checks:
 | State, epoch 3370 | 0.911 / 72% | 0.920 / 74% |
 | Image, epoch 1000 | 0.850 / 38% | 0.866 / 30% |
 
-There's no measurable EMA effect at these checkpoints. Late in a cosine schedule the learning rate is near zero, so the raw weights barely change and the EMA equals them. An EMA effect would show earlier in training, but the raw weights were only kept in the overwritten `latest.pt`, so no early raw checkpoint was saved for comparison.
+There's no measurable EMA effect at these late checkpoints, consistent with the 3-seed EMA-over-training table in 6.2.
 
 ### 6.3 Diffusion policy vs MLP baseline
 
@@ -270,7 +343,8 @@ The two-route test is a 2-means separation compared with the 95th percentile of 
 ## 7. Caveats
 
 - **Optimistic "best snapshot" numbers:** the best snapshots were picked using the same 50 evaluation seeds. Report the final-checkpoint numbers as the main result.
-- **Single run each:** each configuration was trained once (seed 0). No variance over training seeds was measured.
+- **Training seeds:** the state policy was trained with 3 seeds (section 6.2); the image policy and the MLP baseline were trained once each.
+- **Image policy length:** 1000 epochs, against the paper's 3000.
 - **Shared-GPU latencies:** the image DDIM-10 latencies at epochs 900–1000 (99 and 130 ms) and the e500 comparison (87 ms) were measured while other jobs shared the GPU or CPU. Undisturbed values are 73–78 ms.
 - **Success vs reward:** success (≥ 0.95) is a harsher bar than the demonstrators themselves met, so reward is the primary metric.
 
@@ -280,6 +354,9 @@ The two-route test is a 2-means separation compared with the 95th percentile of 
 
 ```
 outputs/
+├── state_seed0/ … state_seed2/  3-seed runs (A100): log.csv, eval/ (EMA and raw per snapshot, ablations_proposal.csv);
+│                                only the final checkpoints/ema_epoch4500.pt is kept on the Mac
+├── ablations_3seeds.md / .csv   3-seed ablation table (mean ± std)
 ├── state_unet/          config.json, log.csv, norm_stats.npz
 │   ├── checkpoints/     ema_epoch0500 … ema_epoch4500.pt, full_epoch3370.pt, epoch0090.pt
 │   └── eval/            ema_epoch*_ddim10/, ablations_full.csv, ablations_ema.csv,
@@ -302,6 +379,28 @@ python src/experiments/ablations.py outputs/state_unet/checkpoints/ema_epoch3000
 python src/experiments/compare_policies.py --diffusion outputs/state_unet/checkpoints/ema_epoch0500.pt \
     --mlp outputs/mlp_state/checkpoints/ema_epoch1000.pt --name state_e500_vs_mlp_e1000
 
+# three training seeds, the proposal ablations on each, and the mean ± std table
+for s in 0 1 2; do python src/train.py --seed $s --snapshot_every 500 --out_dir outputs/state_seed$s; done
+for s in 0 1 2; do python src/experiments/ablations.py outputs/state_seed$s/checkpoints/ema_epoch4500.pt --preset proposal; done
+python src/experiments/ablations.py --aggregate "outputs/state_seed*/eval/ablations_proposal.csv" --out outputs/ablations_3seeds
+
+# report figures -> docs/figures/
+python src/experiments/make_figures.py
+
 # tests (126)
 pytest
 ```
+
+---
+
+## 9. Figures (`docs/figures/`)
+
+| File | Shows |
+|---|---|
+| `learning_curves.png` | Closed-loop reward vs training epoch: state diffusion (3 seeds, mean and range), image diffusion, MLP baseline, human-demo level |
+| `ema_vs_raw.png` | Reward and success vs epoch for EMA and raw weights (3 seeds) |
+| `ablation_steps.png` | DDPM-100 / DDIM-20 / DDIM-10: success (3 seeds) and latency per action chunk |
+| `ablation_horizon.png` | T_a = 1, 4, 8, 15: success and reward (3 seeds) |
+| `diffusion_vs_mlp.png` | Success, reward and action jerk: diffusion vs MLP vs human demos |
+| `multimodal_examples.png` | 32 diffusion samples vs the MLP plan vs the demo at the most multimodal observations |
+| `rollout_strip.png` | Six frames of a successful state-policy rollout (seed 1, final checkpoint) |

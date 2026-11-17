@@ -8,3 +8,7 @@ gym-pusht
 matplotlib
 pytest
 opencv-python
+# notebook (notebooks/diffusion_policy_pusht.ipynb)
+nbformat
+nbconvert
+ipykernel

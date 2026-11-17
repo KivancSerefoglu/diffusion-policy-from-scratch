@@ -1,0 +1,54 @@
+MODELS: Diffusion Policy-C from scratch on Push-T (CS512 final project)
+======================================================================
+
+Download: [TODO: add the shared-folder link to the checkpoints listed below]
+Checkpoints are PyTorch files (torch.save) too large for git. Each holds
+  ema      exponential-moving-average weights (used for all reported results)
+  policy   raw training weights (3-seed runs only; used for the EMA ablation)
+  config   the full training configuration (src/config.py)
+  epoch, step
+plus norm_stats.npz in the same run folder (normalization statistics, needed for evaluation).
+
+Trained models
+--------------
+1. State-based diffusion policy, 3 training seeds (main result)
+   Files:    outputs/state_seed{0,1,2}/checkpoints/ema_epoch4500.pt (526 MB each) + norm_stats.npz
+   Network:  conditional 1D temporal U-Net, channels (256, 512, 1024), kernel 5, GroupNorm(8), Mish,
+             FiLM conditioning on [9 keypoints + agent position over 2 steps ; diffusion-step embedding]
+   Params:   65.8 M
+   Training: 4500 epochs, batch 256, AdamW lr 1e-4 wd 1e-6, cosine LR (500 warm-up steps), EMA,
+             DDPM K = 100, squared-cosine schedule; 4 x A100 (one seed per GPU), about 5.7 h each
+   Result:   reward 0.951 +- 0.014, success 78 +- 5% (DDIM-10, 50 seeds, mean +- std over 3 seeds)
+
+2. State-based diffusion policy, first run (V100)
+   File:     outputs/state_unet/checkpoints/ema_epoch4500.pt (EMA weights only)
+   Same architecture and training as (1), seed 0, 11.0 h on one V100
+   Result:   reward 0.931, success 80% (DDPM-100); 0.915 / 68% (DDIM-10)
+
+3. Image-based diffusion policy
+   File:     outputs/image_unet_e1000/checkpoints/ema_epoch1000.pt
+   Network:  ResNet-18 (torchvision, no pretrained weights) with BatchNorm -> GroupNorm and
+             global average pooling -> spatial softmax (32 keypoints), Linear(64 -> 64),
+             plus agent position; same U-Net as (1); trained end to end; random 84 x 84 crops
+   Params:   78.3 M
+   Training: 1000 epochs (paper: 3000; shortened to fit the compute lease), batch 64, 8.6 h on one V100
+   Result:   reward 0.914, success 42% (DDPM-100)
+
+4. MLP behavior-cloning baseline (state-based)
+   Files:    outputs/mlp_state/checkpoints/ema_epoch1000.pt (best) and ema_epoch4500.pt (final)
+   Network:  4 x 1024 Mish MLP mapping the same observation features directly to 16 x 2 actions (MSE)
+   Params:   3.2 M
+   Training: 4500 epochs, batch 256, same optimizer, schedule and EMA as (1)
+   Result:   reward 0.760 / 0.618, success 20% / 6% (best / final)
+
+Using a checkpoint
+------------------
+Evaluate in the simulator (50 fixed seeds; --device cpu works without a GPU):
+  python src/evaluate.py outputs/state_seed0/checkpoints/ema_epoch4500.pt --inference_steps 10
+In Python:
+  import sys; sys.path.insert(0, "src")
+  from train import load_policy
+  policy, cfg = load_policy("outputs/state_seed0/checkpoints/ema_epoch4500.pt", device="cpu")
+  actions = policy.predict_action({"obs": obs}, policy.make_sampler(10))["action"]   # obs: [B, 2, 20] normalized
+
+All results, ablations and hardware details: docs/RESULTS.md
