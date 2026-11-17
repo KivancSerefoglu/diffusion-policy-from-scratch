@@ -1,7 +1,8 @@
 MODELS: Diffusion Policy-C from scratch on Push-T (CS512 final project)
 ======================================================================
 
-Download: [TODO: add the shared-folder link to the checkpoints listed below]
+Download: https://drive.google.com/drive/folders/13HK817l9k_1EWKvX3PcVNxeVI6BEU2MN?usp=drive_link
+          (folder layout mirrors outputs/: <run>/checkpoints/*.pt + <run>/norm_stats.npz)
 Checkpoints are PyTorch files (torch.save) too large for git. Each holds
   ema      exponential-moving-average weights (used for all reported results)
   policy   raw training weights (3-seed runs only; used for the EMA ablation)
