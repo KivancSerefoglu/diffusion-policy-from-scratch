@@ -35,3 +35,6 @@ data/
 # IDE settings
 .idea/
 .vscode/
+report/*.aux
+report/*.log
+report/*.out

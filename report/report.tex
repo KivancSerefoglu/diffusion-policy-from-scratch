@@ -1,0 +1,649 @@
+\documentclass[11pt]{article}
+\usepackage[letterpaper,margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage[table]{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,calc}
+\usepackage[hidelinks]{hyperref}
+\graphicspath{{../docs/figures/}}
+\setlength{\parskip}{3pt}
+\renewcommand{\arraystretch}{1.12}
+\setlength{\tabcolsep}{4.5pt}
+
+% Plain-LaTeX algorithm environment (no extra packages needed).
+\newcounter{algo}
+\newenvironment{algo}[1]{\refstepcounter{algo}\par\medskip\noindent\begin{minipage}{\linewidth}
+  \rule{\linewidth}{0.6pt}\\ \textbf{Algorithm \thealgo:} #1\\[-6pt]\rule{\linewidth}{0.4pt}\begin{tabbing}
+  \hspace*{1.2em}\=\hspace*{1.2em}\=\hspace*{1.2em}\=\kill}{\end{tabbing}\vspace{-10pt}\rule{\linewidth}{0.6pt}\end{minipage}\medskip}
+
+\title{\textbf{Implementing Diffusion Policy from Scratch:}\\ Visuomotor Policy Learning via Action Diffusion on Push-T}
+\author{Kivanc Serefoglu \quad (Student ID: A20656853)\\ CS512 Computer Vision, Fall 2026 --- Final Project Report (Option 1)}
+\date{November 17, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Diffusion Policy models a robot's action sequence as the output of a conditional denoising diffusion process,
+which lets one policy represent several equally valid ways to solve a task instead of averaging them. I
+implemented the CNN-based Diffusion Policy (Chi et al., IJRR 2024) from the paper's description in PyTorch:
+the DDPM and DDIM samplers, the FiLM-conditioned 1D temporal U-Net, a ResNet-18 visual encoder with GroupNorm
+and spatial softmax, receding-horizon control, and an MLP behavior-cloning baseline. On the Push-T task in the
+gym-pusht simulator, the state-based policy reaches a mean maximum reward of $0.951\pm0.014$ and a success rate
+of $78\pm5\%$ over three training seeds and 50 fixed evaluation seeds, matching the paper's $0.91$--$0.95$; the
+image-based policy reaches $0.914$ after 1000 of the paper's 3000 epochs (paper: $0.84$--$0.91$). The diffusion
+policy beats the MSE baseline (6--20\% success) and produces action sequences as smooth as the human
+demonstrations. Ablations show that 10 DDIM steps match 100 DDPM steps at a tenth of the latency, that executing
+8-step action chunks is essential (29\% success when replanning every step), and that weight averaging (EMA)
+helps only while the learning rate is large. I also observe that sample diversity collapses with long training,
+as the model memorizes the demonstrations.
+\end{abstract}
+
+%----------------------------------------------------------------------------------------------------
+\section{Introduction}
+
+Behavior cloning learns a robot skill from demonstrations by mapping observations to actions with supervised
+learning. The standard formulation, regressing the action with a mean-squared-error loss, has a well-known
+failure: when demonstrators solve the same situation in different ways, the regression target is the
+\emph{average} of those actions, which is often not a valid action at all. In Push-T, the task studied here,
+an agent must push a T-shaped block onto a target pose. Some demonstrators approach the block from its left,
+others from its right; a regressor trained on both can steer between them, straight into the block.
+
+Diffusion Policy~\cite{chi2024diffusion} treats action prediction as conditional generation. A network learns
+to remove noise from a sequence of future actions, conditioned on the current observation. At test time,
+starting from Gaussian noise and denoising step by step produces a sample from the learned action
+distribution, so different samples can commit to different valid strategies. The policy predicts a whole
+sequence of 16 actions, executes the first 8, and then replans, which gives temporally consistent behavior
+while still reacting to new observations.
+
+This project implements Diffusion Policy from scratch (course Option 1): every component that defines the method
+is my own code, written from the paper's equations, and only general-purpose libraries are used (PyTorch,
+torchvision's untrained ResNet-18 backbone, NumPy, the Push-T dataset and the gym-pusht simulator). The
+contributions of this report are:
+\begin{itemize}
+  \item a complete, tested implementation of the state- and image-based CNN Diffusion Policy, a DDIM sampler and
+        an MLP baseline (126 unit tests, including a test that verifies the observation/action timing against
+        human demonstrations in the simulator);
+  \item a reproduction of the paper's Push-T results, with three training seeds for the main configuration;
+  \item the three ablations proposed in my project proposal (denoising steps, action execution horizon, EMA),
+        and a quantitative comparison with the MLP baseline on success, coverage, smoothness, multimodality and
+        latency.
+\end{itemize}
+
+%----------------------------------------------------------------------------------------------------
+\section{Background}
+
+\textbf{Behavior cloning and multimodality.} Explicit policies regress actions directly
+($\hat a = f_\theta(o)$). With an L2 loss they converge to the conditional mean $\mathbb{E}[a\mid o]$, which
+averages distinct modes. Implicit Behavioral Cloning~\cite{florence2022implicit}, which introduced the Push-T
+task, instead learns an energy function over actions, but needs negative sampling and is unstable to train.
+Diffusion Policy keeps the stable regression-style training of explicit policies while representing an
+arbitrary action distribution.
+
+\textbf{Denoising diffusion.} DDPM~\cite{ho2020ddpm} defines a forward process that gradually adds Gaussian
+noise to data over $K$ steps, with signal level $\bar\alpha_k$, so that
+\begin{equation}
+  A^k = \sqrt{\bar\alpha_k}\,A^0 + \sqrt{1-\bar\alpha_k}\,\varepsilon,\qquad \varepsilon\sim\mathcal N(0,I),
+  \label{eq:forward}
+\end{equation}
+and trains a network $\varepsilon_\theta$ to predict the added noise. Sampling reverses the process: from
+$A^K\sim\mathcal N(0,I)$, each step estimates the clean sample from the predicted noise and draws $A^{k-1}$
+from the Gaussian posterior $q(A^{k-1}\mid A^k,A^0)$. Improved DDPM~\cite{nichol2021improved} introduced the
+squared-cosine noise schedule used here. DDIM~\cite{song2021ddim} showed that a network trained with the DDPM
+objective can be sampled deterministically on a subsequence of the $K$ steps, trading a little quality for
+large speed-ups.
+
+\textbf{Conditioning.} Feature-wise linear modulation (FiLM)~\cite{perez2018film} conditions a network on side
+information by predicting a per-channel scale $\gamma$ and shift $\beta$ from it:
+$y=\gamma\odot x+\beta$. Diffusion Policy's U-Net, adapted from the temporal U-Net of
+Diffuser~\cite{janner2022diffuser}, uses FiLM to inject the observation and diffusion step into every residual
+block.
+
+\textbf{Visual features for control.} Spatial softmax~\cite{levine2016end} turns convolutional feature maps into
+expected 2D keypoint coordinates, keeping the spatial information that global average pooling discards; it is
+standard in visuomotor learning~\cite{mandlekar2021matters}. Diffusion Policy combines it with a ResNet-18
+backbone~\cite{he2016resnet} in which BatchNorm is replaced by GroupNorm~\cite{wu2018groupnorm}.
+
+%----------------------------------------------------------------------------------------------------
+\section{Method}
+
+\subsection{Problem formulation}
+At control step $t$ the policy observes the last $T_o=2$ observations $O_t$ and outputs an action sequence
+$A_t$ of length $T_p=16$. Actions are 2D target positions for the agent, in pixels of a $512\times512$
+workspace, normalized to $[-1,1]$. Following the paper, the predicted window starts one step in the past:
+index $0$ is the action taken before $o_t$, index $T_o-1=1$ is the action for the current step, and the
+$T_a=8$ actions with indices $[T_o-1,\,T_o-1+T_a)=[1,9)$ are executed before replanning.
+
+\subsection{Training objective}
+For a demonstration window $(O_t, A_t^0)$, the training step samples a diffusion step $k$ uniformly from
+$\{0,\dots,K-1\}$ with $K=100$ and noise $\varepsilon$, corrupts the actions with Eq.~\eqref{eq:forward}, and
+minimizes
+\begin{equation}
+  \mathcal L(\theta) = \mathbb E_{k,\varepsilon,(O_t,A_t^0)}
+  \big\lVert \varepsilon - \varepsilon_\theta(O_t, A_t^k, k)\big\rVert_2^2 .
+\end{equation}
+The schedule is the squared cosine $\bar\alpha(t)=\cos^2\!\big(\tfrac{t+s}{1+s}\cdot\tfrac{\pi}{2}\big)/
+\cos^2\!\big(\tfrac{s}{1+s}\cdot\tfrac{\pi}{2}\big)$, $s=0.008$, evaluated at $t=(k+1)/K$; per-step
+$\beta_k = 1-\bar\alpha_k/\bar\alpha_{k-1}$ is clamped at $0.999$. Algorithm~\ref{alg:train} summarizes training.
+
+\begin{algo}{Training Diffusion Policy\label{alg:train}}
+\textbf{for} each minibatch of windows $\{(O^{(i)}, A^{0,(i)})\}_{i=1}^{B}$ \textbf{do}\\
+\>  $k^{(i)}\sim\mathcal U\{0,\dots,K-1\}$, \ $\varepsilon^{(i)}\sim\mathcal N(0,I)$ \quad (one per window)\\
+\>  $A^{k,(i)} \gets \sqrt{\bar\alpha_{k^{(i)}}}\,A^{0,(i)} + \sqrt{1-\bar\alpha_{k^{(i)}}}\,\varepsilon^{(i)}$\\
+\>  $c^{(i)} \gets [\,\mathrm{Enc}(O^{(i)})\,;\ \mathrm{StepEmb}(k^{(i)})\,]$ \quad (FiLM conditioning vector)\\
+\>  $\mathcal L \gets \frac{1}{B}\sum_i \lVert \varepsilon^{(i)} - \varepsilon_\theta(A^{k,(i)}, c^{(i)})\rVert^2$\\
+\>  AdamW step on $\theta$ (encoder and U-Net jointly); cosine learning-rate step\\
+\>  $\theta_{\mathrm{EMA}} \gets d_t\,\theta_{\mathrm{EMA}} + (1-d_t)\,\theta$, \quad $d_t=\min\!\big(0.9999,\,\tfrac{1+t}{10+t}\big)$\\
+\textbf{end for}
+\end{algo}
+
+\subsection{Sampling: DDPM and DDIM}
+\textbf{DDPM.} Each reverse step forms the clean-sample estimate
+$\hat A^0=(A^k-\sqrt{1-\bar\alpha_k}\,\hat\varepsilon)/\sqrt{\bar\alpha_k}$, clips it to $[-1,1]$, and samples
+$A^{k-1}$ from $\mathcal N(\tilde\mu_k,\tilde\beta_k I)$ with the posterior mean
+$\tilde\mu_k = \tfrac{\sqrt{\bar\alpha_{k-1}}\,\beta_k}{1-\bar\alpha_k}\hat A^0
++ \tfrac{\sqrt{\alpha_k}(1-\bar\alpha_{k-1})}{1-\bar\alpha_k}A^k$ and fixed variance
+$\tilde\beta_k=\beta_k(1-\bar\alpha_{k-1})/(1-\bar\alpha_k)$; no noise is added at the last step.
+
+\textbf{DDIM.} With $S$ inference steps, the step indices are chosen with \emph{trailing} spacing,
+$\tau_i = \mathrm{round}(K - iK/S) - 1$ (for $S=10$: $99, 89, \dots, 9$), so the first step matches the
+pure-noise input the network was trained for~\cite{lin2024common}. From $\tau$ to the next index $\tau'$
+(with $\bar\alpha=1$ after the last step), the deterministic ($\eta=0$) update is
+$A^{\tau'} = \sqrt{\bar\alpha_{\tau'}}\,\hat A^0 + \sqrt{1-\bar\alpha_{\tau'}}\,\hat\varepsilon$, where
+$\hat\varepsilon$ is recomputed after clipping $\hat A^0$. With $\eta=1$ and $S=K$, my implementation reproduces
+the DDPM posterior exactly (verified in the tests).
+
+\begin{algo}{Closed-loop receding-horizon control\label{alg:control}}
+reset environment; history $\gets [o_0, o_0]$ \quad (pad the first window by repeating $o_0$)\\
+\textbf{while} not done \textbf{and} steps $<300$ \textbf{do}\\
+\>  $A \sim \mathcal N(0,I)^{T_p\times 2}$; \ $c_{\mathrm{obs}} \gets \mathrm{Enc}(\text{history})$\\
+\>  \textbf{for} $k$ in sampler steps (DDPM: $99\ldots0$; DDIM-10: $99, 89, \dots, 9$) \textbf{do}\\
+\>\>    $A \gets \mathrm{step}(\varepsilon_\theta(A, [c_{\mathrm{obs}};\mathrm{StepEmb}(k)]),\,k,\,A)$\\
+\>  \textbf{end for}\\
+\>  chunk $\gets$ unnormalize$(A[\,T_o-1 : T_o-1+T_a\,])$ \quad (indices $1\ldots8$, \emph{not} $0\ldots7$)\\
+\>  \textbf{for} each action $a$ in chunk: \ $o\gets$ env.step$(a)$; append $o$ to history (keep last $T_o$)\\
+\textbf{end while}
+\end{algo}
+
+\subsection{Network architecture}
+Figure~\ref{fig:arch} shows the noise-prediction network. The noisy action sequence is treated as a 1D signal
+over time with the 2 action dimensions as channels. Each conditional residual block applies
+Conv1d--GroupNorm(8)--Mish~\cite{misra2020mish}, FiLM, and a second Conv1d--GroupNorm--Mish, plus a residual
+$1\times1$ convolution. The encoder has three levels with $(256, 512, 1024)$ channels and two blocks each,
+downsampling the horizon $16\to8\to4$ with stride-2 convolutions; two bottleneck blocks follow; the decoder
+concatenates skip connections and upsamples $4\to8\to16$ with transposed convolutions. A final
+Conv1d--GroupNorm--Mish block and a $1\times1$ convolution map back to 2 channels. The FiLM conditioning vector
+concatenates the flattened observation features of both steps with a 256-dimensional diffusion-step embedding
+(a sinusoidal code~\cite{vaswani2017attention} followed by a two-layer MLP). Kernel size is 5. The network
+has 65.8M parameters.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\footnotesize, >=Stealth,
+  blk/.style={draw, rounded corners=2pt, fill=blue!8, minimum height=7mm, minimum width=19mm, align=center},
+  io/.style={draw, rounded corners=2pt, fill=gray!12, minimum height=7mm, align=center},
+  cond/.style={draw, rounded corners=2pt, fill=orange!15, minimum height=7mm, align=center},
+  arr/.style={->, thick}]
+  \node[io] (in) {noisy actions\\$A^k\in\mathbb R^{16\times2}$};
+  \node[blk, right=5mm of in] (d1) {2$\times$ResBlock\\2$\to$256, $T{=}16$};
+  \node[blk, right=5mm of d1] (d2) {2$\times$ResBlock\\256$\to$512, $T{=}8$};
+  \node[blk, right=5mm of d2] (d3) {2$\times$ResBlock\\512$\to$1024, $T{=}4$};
+  \node[blk, below=9mm of d3] (mid) {2$\times$ResBlock\\bottleneck, $T{=}4$};
+  \node[blk, left=5mm of mid] (u1) {cat skip; 2$\times$ResBlock\\2048$\to$512, up $T{=}8$};
+  \node[blk, left=5mm of u1] (u2) {cat skip; 2$\times$ResBlock\\1024$\to$256, up $T{=}16$};
+  \node[io, left=5mm of u2] (out) {predicted noise\\$\hat\varepsilon\in\mathbb R^{16\times2}$};
+  \draw[arr] (in) -- (d1);
+  \draw[arr] (d1) -- (d2);
+  \draw[arr] (d2) -- (d3);
+  \draw[arr] (d3) -- (mid);
+  \draw[arr] (mid) -- (u1);
+  \draw[arr] (u1) -- (u2);
+  \draw[arr] (u2) -- (out);
+  \draw[arr, dashed, gray] (d3.south west) to[bend right=15] (u1.north east);
+  \draw[arr, dashed, gray] (d2.south) to[bend right=10] (u2.north east);
+  % conditioning
+  \node[cond, above=9mm of d2, minimum width=40mm] (c)
+    {FiLM conditioning $c=[\,\mathrm{Enc}(O_t)\,;\,\mathrm{StepEmb}(k)\,]$\\ every ResBlock: $y=\gamma(c)\odot x+\beta(c)$};
+  \node[cond, left=6mm of c] (obs) {observations $O_t$ ($T_o{=}2$)\\state: 20-d / image: ResNet-18};
+  \node[cond, right=6mm of c] (k) {diffusion step $k$\\sinusoidal + MLP};
+  \draw[arr] (obs) -- (c); \draw[arr] (k) -- (c);
+  \draw[arr, orange!70!black] (c.south) -- (d2.north);
+  \draw[arr, orange!70!black] (c.south west) -- (d1.north);
+  \draw[arr, orange!70!black] (c.south east) -- (d3.north);
+\end{tikzpicture}
+
+\vspace{4pt}
+\begin{tikzpicture}[font=\footnotesize, >=Stealth,
+  b/.style={draw, rounded corners=2pt, fill=blue!8, minimum height=6mm, align=center},
+  f/.style={draw, rounded corners=2pt, fill=orange!15, minimum height=6mm, align=center}]
+  \node (x) {$x$};
+  \node[b, right=4mm of x] (c1) {Conv1d$_5$--GN--Mish};
+  \node[f, right=4mm of c1] (film) {FiLM $\gamma(c)\odot h+\beta(c)$};
+  \node[b, right=4mm of film] (c2) {Conv1d$_5$--GN--Mish};
+  \node[draw, circle, inner sep=1pt, right=4mm of c2] (plus) {$+$};
+  \node[right=4mm of plus] (y) {$y$};
+  \draw[->] (x) -- (c1); \draw[->] (c1) -- (film); \draw[->] (film) -- (c2); \draw[->] (c2) -- (plus);
+  \draw[->] (plus) -- (y);
+  \draw[->] (x.south) -- ++(0,-4mm) -| node[pos=0.25, below]{\scriptsize Conv1d$_1$ (if channels change)} (plus.south);
+\end{tikzpicture}
+\caption{Top: the conditional 1D temporal U-Net $\varepsilon_\theta$ (channel counts and horizon length per
+level; arrows along the top row downsample with stride-2 convolutions, along the bottom row upsample with transposed convolutions; dashed arrows are skip connections; the output head is a Conv1d block and a $1\times1$ convolution). Bottom: one conditional residual block. The observation and the
+diffusion step enter every block through FiLM; the convolutions see only the action sequence.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Observation encoders}
+\textbf{State-based.} The observation at each step is the 9 keypoints of the T block and the agent position
+(20 numbers, normalized), so the conditioning has $2\times20=40$ dimensions. In the simulator, the keypoints
+are rebuilt from the block pose with a rigid 9-point template fitted to the training data.
+
+\textbf{Image-based.} Each $96\times96$ RGB frame is cropped to $84\times84$ (random crops in training, the
+center crop at evaluation) and encoded by a ResNet-18 trunk without pretrained weights, with every BatchNorm
+replaced by GroupNorm (16 channels per group) and the global pooling and classifier removed. Its
+$512\times3\times3$ feature map is reduced by a spatial softmax with 32 learned keypoints,
+$(x_j,y_j)=\sum_{u,v}\mathrm{softmax}_{u,v}(f_j(u,v)/T)\,(x_v, y_u)$, to 64 coordinates, followed by a linear
+layer to 64 features. The normalized agent position is appended (66 per step, 132 in total). The encoder is
+shared across the two steps and trained end to end with the U-Net (78.3M parameters in total).
+
+\subsection{Baseline}
+The MLP behavior-cloning baseline uses the same observation features, windows, normalization, optimizer, EMA and
+evaluation. A 4-layer, 1024-unit MLP with Mish activations maps the 40 observation numbers directly to the
+$16\times2$ action sequence and is trained with MSE (3.2M parameters). It isolates the effect of the diffusion
+action head.
+
+%----------------------------------------------------------------------------------------------------
+\section{Implementation}
+
+\textbf{What is my own code.} All of the method is implemented from scratch in PyTorch~\cite{paszke2019pytorch}
+in about 3,400 lines of Python, plus about 1,450 lines of tests: the dataset windowing and normalization, the DDPM
+and DDIM schedulers, the sinusoidal step embedding, FiLM, the conditional U-Net, the spatial softmax and GroupNorm
+modifications, the policy, the training loop with EMA, closed-loop evaluation, the MLP baseline and all experiment
+scripts. External libraries are used only for general functionality and are cited: torchvision~\cite{torchvision}
+provides the untrained ResNet-18 layer definitions; NumPy~\cite{harris2020numpy} and zarr~\cite{zarr} read the
+dataset; gym-pusht~\cite{gympusht} on Gymnasium~\cite{towers2024gymnasium} is the simulator;
+OpenCV~\cite{bradski2000opencv} writes videos; Matplotlib~\cite{hunter2007matplotlib} draws figures; pytest runs the
+tests. No code from the paper's authors, Hugging Face \texttt{diffusers} or LeRobot was used.
+
+\textbf{Data pipeline.} The Push-T dataset~\cite{chi2024diffusion} has 206 human demonstrations (25,650 frames at
+10\,Hz). I split it by episode (185 train, 21 validation, fixed seed) so that no validation frame is seen in
+training, and normalize every quantity to $[-1,1]$ with training-split statistics only. This yields 21,919
+training and 2,289 validation windows.
+
+\textbf{Verifying the timing convention.} An off-by-one between the observation history and the executed actions
+is easy to make and hard to notice, so I tested it directly. A ``replay policy'' that returns each demonstration's
+own 16-step action window was run through the actual evaluation code. With the correct execution slice $[1,9)$,
+the simulator reproduces the recorded states with 0.00\,px error and the policy receives exactly the dataset's
+observations; shifting the slice by one step in either direction (including the natural mistake $[0,8)$) makes
+the replay diverge by 21--23\,px. Separately, the simulator's rendered $96\times96$ frames match the dataset images
+to within 0.03--0.12 intensity levels on average, so the image policy is evaluated on the same kind of input it was
+trained on.
+
+\textbf{Testing.} 126 unit tests cover, among other things: the schedule properties; that the true noise recovers
+the clean sample; that DDPM and DDIM sampling with an analytic optimal denoiser converge to a target and keep two
+modes separate (the multimodality of Fig.~3 of the paper); FiLM correctness with finite-difference gradient checks;
+the temporal resolution at every U-Net level; that gradients reach every parameter, including the first ResNet
+convolution in end-to-end image training; checkpoint round trips; and the replay test above.
+
+\textbf{Compute.} Training ran on Chameleon Cloud~\cite{keahey2020chameleon} bare-metal nodes, one experiment per
+GPU: first on 4$\times$NVIDIA V100 32GB (state policy, image policy, MLP), then on 4$\times$NVIDIA A100 80GB (three
+training seeds of the state policy and all ablations). Development and unit tests ran on an Apple M1 Max laptop.
+Table~\ref{tab:train} lists the training configurations; the optimizer settings follow the paper (AdamW
+\cite{loshchilov2019adamw}, learning rate $10^{-4}$, weight decay $10^{-6}$, cosine schedule with 500 warm-up
+steps).
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{lccc}
+\toprule
+ & State diffusion & Image diffusion & MLP baseline \\
+\midrule
+Parameters & 65.8M & 78.3M & 3.2M \\
+Epochs (paper) & 4500 (4500) & 1000 (3000) & 4500 \\
+Batch size & 256 & 64 & 256 \\
+Optimizer steps & 382,500 & 342,000 & 382,500 \\
+Time per epoch & 8.8\,s V100 / 4.5\,s A100 & 31\,s V100 / 25\,s A100 & 0.7\,s \\
+Wall-clock & 11.0\,h (V100), 5.5--6\,h per seed (A100) & 8.6\,h (V100) & 0.9\,h \\
+\bottomrule
+\end{tabular}
+\caption{Training configurations. The image policy was trained for 1000 instead of 3000 epochs because the full
+schedule (about 26\,h on a V100) did not fit the compute lease.}
+\label{tab:train}
+\end{table}
+
+\textbf{Deviations from the paper.} (1) FiLM is applied once per residual block rather than after every
+convolution, as in the Diffuser-style block the paper builds on. (2) FiLM predicts $\Delta\gamma$ and uses
+$\gamma=1+\Delta\gamma$, which starts each block near the identity. (3) The image policy was trained for 1000 epochs.
+(4) The AdamW betas $(0.95,0.999)$, the EMA warm-up and the validation split are my own choices, as the paper does
+not specify them. (5) The proposal's $T_a=16$ is impossible with $T_p=16$ and $T_o=2$ (only 15 predicted actions
+start at the current step), so the largest tested value is $T_a=15$.
+
+%----------------------------------------------------------------------------------------------------
+\section{Experimental Setup}
+
+Every policy is evaluated closed loop in gym-pusht on the same 50 fixed environment seeds (100000--100049), using
+the EMA weights unless stated otherwise. An episode ends when the T covers more than 95\% of the goal or after 300
+steps. I report several metrics, following the paper where possible:
+\begin{itemize}
+  \item \textbf{Mean max reward}, the primary metric: the environment reward $\mathrm{clip}(\text{coverage}/0.95,0,1)$,
+        maximized over the episode and averaged over seeds. This is the paper's Push-T score.
+  \item \textbf{Mean max coverage}: the raw overlap between the T and the goal.
+  \item \textbf{Success rate}: the share of episodes reaching coverage $\geq0.95$. This is strict: only 3\% of the
+        human demonstrations reach it (their mean max coverage is 0.90 and their mean reward 0.947).
+  \item \textbf{Inference latency} per predicted action chunk (GPU-synchronized wall-clock) and the number of
+        network evaluations (NFE) per chunk.
+  \item \textbf{Smoothness} of the executed actions (mean step size and jerk $\lVert a_{t+1}-2a_t+a_{t-1}\rVert$),
+        and \textbf{multimodality} of sampled action sequences (Section~\ref{sec:mlp}).
+\end{itemize}
+With 50 episodes, the standard error of a success rate is about 7 percentage points, so smaller differences
+between single runs are not meaningful. The main configuration was therefore trained with three seeds.
+
+%----------------------------------------------------------------------------------------------------
+\section{Results}
+
+\subsection{Main results}
+Table~\ref{tab:main} compares the trained policies with the paper. The state-based policy reaches a reward of
+$0.951\pm0.014$ over three training seeds, within the paper's reported range and above the human demonstrators'
+0.947, with a 78\% success rate. The image-based policy reaches 0.914 with DDPM sampling, at the top of the paper's
+range, despite having a third of the training. The MLP baseline is far behind.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{lcccc}
+\toprule
+Policy (50 evaluation seeds) & Reward & Coverage & Success & Latency / chunk \\
+\midrule
+\textbf{State diffusion, 3 seeds, DDIM-10} & $\mathbf{0.951\pm0.014}$ & $0.911\pm0.013$ & $\mathbf{78\pm5\%}$ & 58\,ms (A100) \\
+State diffusion, 3 seeds, DDPM-100 & $0.944\pm0.019$ & $0.905\pm0.018$ & $75\pm8\%$ & 576\,ms (A100) \\
+State diffusion, first run, DDPM-100 & 0.931 & 0.893 & 80\% & 706\,ms (V100) \\
+Image diffusion, 1000 epochs, DDPM-100 & 0.914 & 0.874 & 42\% & 900\,ms (V100) \\
+MLP baseline, best / final checkpoint & 0.760 / 0.618 & 0.726 / 0.588 & 20\% / 6\% & 0.7\,ms \\
+Human demonstrations & 0.947 & 0.90 & 3\% & --- \\
+\midrule
+Paper, state, CNN~\cite{chi2024diffusion} & 0.95 / 0.91 & --- & --- & --- \\
+Paper, image, CNN~\cite{chi2024diffusion} & 0.91 / 0.84 & --- & --- & --- \\
+\bottomrule
+\end{tabular}
+\caption{Closed-loop results. ``$\pm$'' is the standard deviation over three training seeds. The paper reports
+the best checkpoint / the average over the last checkpoints.}
+\label{tab:main}
+\end{table}
+
+Figure~\ref{fig:curves} shows closed-loop reward during training, evaluated every 500 epochs (100 for the image
+policy). The state policy is already at 0.97 after 500 epochs and stays at 0.94--0.96; the image policy rises from
+0.86 to 0.93 by epoch 500 and then varies between 0.85 and 0.93. The MLP peaks at epoch 1000 and degrades
+afterwards. Figure~\ref{fig:rollout} shows a successful rollout.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.82\linewidth]{learning_curves.png}
+\caption{Mean max reward on the 50 evaluation seeds during training (DDIM-10 for the diffusion policies). The
+shaded band is the range over three training seeds.}
+\label{fig:curves}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{rollout_strip.png}
+\caption{A successful rollout of the final state policy (DDIM-10): the agent (blue disk) circles the T, pushes it
+onto the green goal and finishes at 95\% coverage after 127 steps. The overlay shows the predicted 16-step plan
+(blue) and the executed chunk (orange).}
+\label{fig:rollout}
+\end{figure}
+
+\subsection{Diffusion policy versus MLP regression}
+\label{sec:mlp}
+Figure~\ref{fig:mlp} and Table~\ref{tab:mlp} compare the two action heads with identical observations and
+training. The diffusion policy succeeds 4--13 times more often. Its executed actions are as smooth as the human
+demonstrations (jerk 5.3--5.4\,px against 5.6\,px), while the MLP's are 1.8--4.4 times jerkier. Both show a
+similar small jump when a new action chunk starts (ratio of the step at a chunk boundary to the step within a chunk,
+1.4--1.5), so receding-horizon replanning does not cause jerks of its own.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{diffusion_vs_mlp.png}
+\caption{Task success, reward and smoothness of the diffusion policy and the MLP baseline. Error bars: standard
+deviation over three training seeds. The smoothness bar of the diffusion policy comes from the first (single-seed)
+run at epoch 3000, where executed actions were recorded for this comparison.}
+\label{fig:mlp}
+\end{figure}
+
+To test multimodality directly, I drew 32 action sequences per observation from the diffusion policy on 256
+held-out validation windows and compared them with the demonstrated actions and the MLP's single prediction
+(Table~\ref{tab:mlp}). A two-route split is counted when a 2-means clustering of the samples is better separated
+than for 95\% of single-Gaussian clouds with the same mean and covariance (this test flags 13\% of truly unimodal
+clouds by chance). Early in training (epoch 500) the samples spread by 7.2\,px and split into two routes on 25\% of
+observations; the closest sample is 23\,px from the demonstration, against 34\,px for the MLP. Figure~\ref{fig:mm}
+shows the clearest cases: the samples go around different sides of the T, while the MLP's plan cuts through the
+block, the average of the two routes. By epoch 3000 the samples have collapsed (1.6\,px spread, two-route rate at the
+13\% chance level), discussed in Section~\ref{sec:discussion}.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{lcc}
+\toprule
+ & Diffusion epoch 500 & Diffusion epoch 3000 \\
+\midrule
+Spread of 32 samples around their mean & 7.2\,px & 1.6\,px \\
+Closest of 32 samples to the demonstration & 23.1\,px & 26.1\,px \\
+Average sample to the demonstration & 31.0\,px & 28.0\,px \\
+MLP prediction to the demonstration & 34.2\,px & 34.2\,px \\
+Observations with a two-route split & 25\% & 13\% (chance) \\
+\midrule
+Executed-action jerk: diffusion / MLP / demos & 5.4 / 9.9 / 5.6\,px & 5.3 / 9.9 (23.5 final) / 5.6\,px \\
+\bottomrule
+\end{tabular}
+\caption{Multimodality on 256 validation windows (first state run) and smoothness of executed actions over the 50
+evaluation episodes. MLP: best checkpoint (epoch 1000) unless noted.}
+\label{tab:mlp}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.75\linewidth]{multimodal_examples.png}
+\caption{The four validation observations with the most spread among 32 diffusion samples (blue, epoch 500),
+with the MLP prediction (red) and the demonstration (green). The samples split around both sides of the T; the MLP
+averages them into a path through the block.}
+\label{fig:mm}
+\end{figure}
+
+\subsection{Ablations}
+All three ablations from the proposal were evaluated on the final checkpoints of the three training seeds
+(Table~\ref{tab:ablation}, Figures~\ref{fig:steps}--\ref{fig:ema}).
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{llcccc}
+\toprule
+Ablation & Setting & Success & Reward & Latency / chunk & NFE \\
+\midrule
+\multirow{3}{*}{A. Denoising steps} & DDPM, 100 steps & $75\pm8\%$ & $0.944\pm0.019$ & 576\,ms & 100 \\
+ & DDIM, 20 steps & $75\pm6\%$ & $0.946\pm0.018$ & 116\,ms & 20 \\
+ & DDIM, 10 steps & $78\pm5\%$ & $0.951\pm0.014$ & 58\,ms & 10 \\
+\midrule
+\multirow{4}{*}{B. Action horizon (DDIM-10)} & $T_a=1$ & $29\pm3\%$ & $0.822\pm0.035$ & 58\,ms & 10 \\
+ & $T_a=4$ & $42\pm7\%$ & $0.904\pm0.027$ & 58\,ms & 10 \\
+ & $T_a=8$ & $78\pm5\%$ & $0.951\pm0.014$ & 58\,ms & 10 \\
+ & $T_a=15$ (maximum) & $63\pm6\%$ & $0.907\pm0.021$ & 58\,ms & 10 \\
+\midrule
+\multirow{2}{*}{C. EMA (DDIM-10, final)} & EMA weights & $78\pm5\%$ & $0.951\pm0.014$ & 58\,ms & 10 \\
+ & raw weights & $78\pm5\%$ & $0.952\pm0.012$ & 58\,ms & 10 \\
+\bottomrule
+\end{tabular}
+\caption{Ablations: mean $\pm$ standard deviation over three training seeds, 50 evaluation seeds each, A100.}
+\label{tab:ablation}
+\end{table}
+
+\textbf{A. Denoising steps.} DDIM with 10 steps is as good as DDPM with 100 steps on every seed, at ten times lower
+latency (58 against 576\,ms on an A100; 210 against 2136\,ms on a laptop CPU). In the earlier single-seed run, even
+5 DDIM steps reached a reward of 0.912. Because the action space is low-dimensional and the policy replans every 8
+steps, small sampling errors do not accumulate.
+
+\textbf{B. Action horizon.} Executing 8 actions per prediction is clearly best. Replanning after every action
+($T_a=1$) cuts success from 78\% to 29\%: consecutive predictions can commit to different modes, so the agent
+dithers between strategies, which is exactly the motivation for action chunking in the paper. Executing too long
+($T_a=15$, 63\%) also hurts, because the plan is followed without feedback while the block moves.
+
+\textbf{C. EMA.} At the final checkpoint, EMA and raw weights perform identically. Evaluating both at every
+snapshot (Figure~\ref{fig:ema}) shows when EMA matters: with EMA, success is higher at every snapshot up to epoch
+2500 (by 4--14 points on average over the seeds, e.g.\ 79\% vs.\ 65\% at epoch 500), and the two coincide after
+that. Averaging smooths out the noise of large updates; once the cosine schedule has reduced the learning rate, the
+raw weights stop moving and the average equals them.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.49\linewidth]{ablation_steps.png}\hfill
+\includegraphics[width=0.49\linewidth]{ablation_horizon.png}
+\caption{Ablations A (left: success and latency per sampler) and B (right: success and reward per action
+horizon), mean $\pm$ standard deviation over three training seeds.}
+\label{fig:steps}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.85\linewidth]{ema_vs_raw.png}
+\caption{Ablation C over training: reward and success of the EMA and raw weights at every snapshot (mean and
+range over three training seeds).}
+\label{fig:ema}
+\end{figure}
+
+%----------------------------------------------------------------------------------------------------
+\section{Discussion}
+\label{sec:discussion}
+
+\textbf{Comparison with the paper.} The state-based result ($0.951\pm0.014$) lies inside the paper's range
+($0.91$ average, $0.95$ best), and the three seeds (0.935, 0.955, 0.961) show the result is not a lucky run. The
+image-based result (0.914) equals the paper's best checkpoint after only 1000 epochs. Two caveats apply to the
+comparison: the paper summarizes many checkpoints while I report a final checkpoint, and evaluation seeds and
+initial-state distributions are not identical. The differences are therefore within what these protocols can
+resolve. The image policy's snapshots vary more (0.85--0.93) than the state policy's, so its single-run number is
+less certain; training it longer and with more seeds is the clearest improvement left.
+
+\textbf{Memorization and the loss of diversity.} The most surprising result is that long training makes the
+policy almost deterministic. The noise-prediction loss on held-out demonstrations rose from 0.03 to 0.20 while the
+training loss kept falling, and the spread of sampled actions dropped from 7.2 to 1.6\,px. With only 185 training
+demonstrations, the network memorizes them, and for most observations a single memorized trajectory dominates.
+Closed-loop reward declined only slightly (0.97 at epoch 500 to 0.95), because one good strategy is enough to solve
+Push-T. Two practical consequences follow: validation loss is a poor criterion for selecting checkpoints (rollout
+performance must be measured directly), and claims about multimodality depend on when in training they are
+measured.
+
+\textbf{Strengths and weaknesses.} The diffusion policy is markedly more successful and smoother than direct
+regression and needs no task-specific tuning. Its main cost is inference: 10 network evaluations per action chunk
+(58--74\,ms on a GPU) against one for the MLP. With 8-step chunks at 10\,Hz this leaves ample margin for real-time
+control, but DDPM with 100 steps (0.6--0.9\,s per chunk) would not. Image-based training is also expensive: the
+per-step cost is dominated by many small operations, so neither fp16 mixed precision nor a faster GPU reduced the
+epoch time by more than 20\%.
+
+\textbf{Problems found and fixed.} Several issues were found by testing rather than by inspecting the outputs:
+\begin{itemize}
+  \item gym-pusht's reset-to-state sets the block position before its angle, leaving the block offset by up to
+        90\,px; resetting twice and subtracting the measured offset fixed it, which made the replay test possible.
+  \item My first DDPM sampler copied schedule tensors from CPU to GPU on every step, which made DDIM look 17 times
+        faster instead of 10; returning Python scalars for a single step fixed the latency comparison (and sped up
+        DDPM by about 30\%).
+  \item My first multimodality criterion (cluster distance greater than twice the cluster spread) flagged 98\% of
+        single-Gaussian clouds; I replaced it with the per-observation Gaussian null test used above.
+  \item The first EMA ablation could not compare weights early in training, because snapshots stored only the EMA
+        weights; the three-seed runs store both.
+\end{itemize}
+
+\textbf{Limitations.} The image policy and the MLP were trained once each; the image policy received a third of the
+paper's training; success rates from 50 episodes carry about 7 points of standard error; and all results are in
+simulation.
+
+%----------------------------------------------------------------------------------------------------
+\section{Conclusion}
+I implemented Diffusion Policy from scratch and reproduced its Push-T results: a state-based reward of
+$0.951\pm0.014$ over three training seeds and an image-based reward of 0.914, both at the level reported in the
+paper. Compared with MSE regression trained identically, the diffusion action head is four times more successful,
+produces human-like smooth actions, and represents several valid routes around the block where regression averages
+them. The ablations confirm the paper's design choices: DDIM with 10 steps keeps performance at a tenth of the
+latency, executing 8-step action chunks is essential, and EMA helps while the learning rate is large. Future work
+would train the image policy for the full schedule with several seeds and study how to keep sample diversity during
+long training, for example with early stopping on rollout performance or stronger data augmentation.
+
+%----------------------------------------------------------------------------------------------------
+\appendix
+\section{Using the Program}
+\sloppy
+The code is in the repository \texttt{diffusion-policy-from-scratch}; \texttt{requirements.txt} lists the Python
+packages, \texttt{data.txt} describes and links the dataset, and \texttt{model.txt} lists the trained checkpoints.
+All commands are run from the repository root.
+\begin{itemize}
+  \item \textbf{Setup:} \texttt{pip install -r requirements.txt}; download the Push-T dataset to
+        \texttt{data/pusht/} as described in \texttt{data.txt}; check it with \texttt{python src/check\_dataset.py}.
+  \item \textbf{Notebook:} \texttt{notebooks/diffusion\_policy\_pusht.ipynb} loads the saved checkpoints and
+        reproduces the key results (rollouts, latency, multimodality, tables, figures, tests) on a CPU.
+  \item \textbf{Training:} \texttt{python src/train.py} (state policy with the paper's settings);
+        \texttt{--mode image --batch\_size 64} for the image policy; \texttt{--policy mlp} for the baseline. Every
+        setting in \texttt{src/config.py} is a command-line flag (e.g.\ \texttt{--epochs}, \texttt{--seed},
+        \texttt{--down\_dims}), and \texttt{--resume} continues from a checkpoint.
+  \item \textbf{Evaluation:} \texttt{python src/evaluate.py <checkpoint> --inference\_steps 10} runs 50 seeds and
+        writes per-episode metrics, a summary and rollout videos; \texttt{--n\_action\_steps} and \texttt{--no\_ema}
+        change $T_a$ and the weights.
+  \item \textbf{Experiments:} \texttt{src/experiments/ablations.py} (ablations and seed aggregation),
+        \texttt{compare\_policies.py} (diffusion vs.\ MLP, multimodality), \texttt{make\_figures.py} (figures);
+        \texttt{pytest} runs the 126 unit tests.
+\end{itemize}
+
+%----------------------------------------------------------------------------------------------------
+\begin{thebibliography}{99}\small\raggedright
+\bibitem{chi2024diffusion} C.~Chi, Z.~Xu, S.~Feng, E.~Cousineau, Y.~Du, B.~Burchfiel, R.~Tedrake, and S.~Song,
+  ``Diffusion Policy: Visuomotor policy learning via action diffusion,'' \emph{The International Journal of Robotics
+  Research}, 2024. Conference version in \emph{Proc. Robotics: Science and Systems (RSS)}, 2023.
+\bibitem{ho2020ddpm} J.~Ho, A.~Jain, and P.~Abbeel, ``Denoising diffusion probabilistic models,'' in \emph{Advances
+  in Neural Information Processing Systems (NeurIPS)}, 2020.
+\bibitem{song2021ddim} J.~Song, C.~Meng, and S.~Ermon, ``Denoising diffusion implicit models,'' in \emph{Proc.
+  International Conference on Learning Representations (ICLR)}, 2021.
+\bibitem{nichol2021improved} A.~Q.~Nichol and P.~Dhariwal, ``Improved denoising diffusion probabilistic models,'' in
+  \emph{Proc. International Conference on Machine Learning (ICML)}, 2021.
+\bibitem{lin2024common} S.~Lin, B.~Liu, J.~Li, and X.~Yang, ``Common diffusion noise schedules and sample steps are
+  flawed,'' in \emph{Proc. IEEE/CVF Winter Conference on Applications of Computer Vision (WACV)}, 2024.
+\bibitem{perez2018film} E.~Perez, F.~Strub, H.~de Vries, V.~Dumoulin, and A.~Courville, ``FiLM: Visual reasoning
+  with a general conditioning layer,'' in \emph{Proc. AAAI Conference on Artificial Intelligence}, 2018.
+\bibitem{janner2022diffuser} M.~Janner, Y.~Du, J.~B.~Tenenbaum, and S.~Levine, ``Planning with diffusion for
+  flexible behavior synthesis,'' in \emph{Proc. International Conference on Machine Learning (ICML)}, 2022.
+\bibitem{florence2022implicit} P.~Florence, C.~Lynch, A.~Zeng, O.~A.~Ramirez, A.~Wahid, L.~Downs, A.~Wong, J.~Lee,
+  I.~Mordatch, and J.~Tompson, ``Implicit behavioral cloning,'' in \emph{Proc. Conference on Robot Learning (CoRL)},
+  2021.
+\bibitem{levine2016end} S.~Levine, C.~Finn, T.~Darrell, and P.~Abbeel, ``End-to-end training of deep visuomotor
+  policies,'' \emph{Journal of Machine Learning Research}, vol.~17, no.~39, pp.~1--40, 2016.
+\bibitem{mandlekar2021matters} A.~Mandlekar, D.~Xu, J.~Wong, S.~Nasiriany, C.~Wang, R.~Kulkarni, L.~Fei-Fei,
+  S.~Savarese, Y.~Zhu, and R.~Mart\'{i}n-Mart\'{i}n, ``What matters in learning from offline human demonstrations for
+  robot manipulation,'' in \emph{Proc. Conference on Robot Learning (CoRL)}, 2021.
+\bibitem{he2016resnet} K.~He, X.~Zhang, S.~Ren, and J.~Sun, ``Deep residual learning for image recognition,'' in
+  \emph{Proc. IEEE Conference on Computer Vision and Pattern Recognition (CVPR)}, 2016.
+\bibitem{wu2018groupnorm} Y.~Wu and K.~He, ``Group normalization,'' in \emph{Proc. European Conference on Computer
+  Vision (ECCV)}, 2018.
+\bibitem{vaswani2017attention} A.~Vaswani \emph{et al.}, ``Attention is all you need,'' in \emph{Advances in Neural
+  Information Processing Systems (NeurIPS)}, 2017.
+\bibitem{misra2020mish} D.~Misra, ``Mish: A self regularized non-monotonic activation function,'' in \emph{Proc.
+  British Machine Vision Conference (BMVC)}, 2020.
+\bibitem{loshchilov2019adamw} I.~Loshchilov and F.~Hutter, ``Decoupled weight decay regularization,'' in \emph{Proc.
+  International Conference on Learning Representations (ICLR)}, 2019.
+\bibitem{paszke2019pytorch} A.~Paszke \emph{et al.}, ``PyTorch: An imperative style, high-performance deep learning
+  library,'' in \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2019.
+\bibitem{torchvision} TorchVision maintainers and contributors, ``TorchVision: PyTorch's computer vision library,''
+  2016. [Online]. Available: \url{https://github.com/pytorch/vision}
+\bibitem{harris2020numpy} C.~R.~Harris \emph{et al.}, ``Array programming with NumPy,'' \emph{Nature}, vol.~585,
+  pp.~357--362, 2020.
+\bibitem{zarr} Zarr developers, ``Zarr: chunked, compressed, N-dimensional arrays for Python.'' [Online]. Available:
+  \url{https://zarr.dev}
+\bibitem{gympusht} Hugging Face, ``gym-pusht: A gymnasium environment for the Push-T task.'' [Online]. Available:
+  \url{https://github.com/huggingface/gym-pusht}
+\bibitem{towers2024gymnasium} M.~Towers \emph{et al.}, ``Gymnasium: A standard interface for reinforcement learning
+  environments,'' 2024. [Online]. Available: \url{https://gymnasium.farama.org}
+\bibitem{bradski2000opencv} G.~Bradski, ``The OpenCV library,'' \emph{Dr. Dobb's Journal of Software Tools}, 2000.
+\bibitem{hunter2007matplotlib} J.~D.~Hunter, ``Matplotlib: A 2D graphics environment,'' \emph{Computing in Science
+  \& Engineering}, vol.~9, no.~3, pp.~90--95, 2007.
+\bibitem{keahey2020chameleon} K.~Keahey \emph{et al.}, ``Lessons learned from the Chameleon testbed,'' in \emph{Proc.
+  USENIX Annual Technical Conference (ATC)}, 2020.
+\end{thebibliography}
+
+\end{document}
